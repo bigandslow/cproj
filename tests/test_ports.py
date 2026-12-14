@@ -154,6 +154,59 @@ class TestPortsFreeAndPrune(unittest.TestCase):
         with self.assertRaises(CprojError):
             self._prune()
 
+    def test_prune_keeps_a_registered_worktree_reached_through_a_symlink(self):
+        # git lists the path as given; cproj stores the resolved path.
+        real = self.temp_dir / "real"
+        real.mkdir()
+        link = self.temp_dir / "link"
+        link.symlink_to(real)
+        _git(self.repo, "worktree", "add", "-q", "-b", "via-link", str(link / "wt"))
+        _git(self.repo, "worktree", "lock", str(link / "wt"))
+        os.rename(real / "wt", self.temp_dir / "elsewhere")
+        self._registry({"proj": {str(real / "wt"): 6}})
+        self.assertEqual(self._prune()["freed"], [])
+        self.assertEqual(self._allocations(), {str(real / "wt"): 6})
+
+    def test_free_and_prune_from_a_cproj_worktree_use_the_main_project(self):
+        wt = self.temp_dir / "wt"
+        _git(self.repo, "worktree", "add", "-q", "-b", "wt", str(wt))
+        (wt / ".cproj" / ".agent.json").write_text(
+            json.dumps({"project": {"name": "proj", "repo_path": str(self.repo)}})
+        )
+        (wt / ".cproj" / "project.yaml").write_text("name: wrong\n")  # worktree-local edit
+        gone_a, gone_b = self.temp_dir / "gone-a", self.temp_dir / "gone-b"
+        self._registry({"proj": {str(gone_a): 3, str(gone_b): 4}})
+        os.chdir(wt)
+        self._free(path=gone_a)
+        self.assertEqual(self._prune()["freed"], [{"offset": 4, "path": str(gone_b)}])
+        self.assertEqual(self._allocations(), {})
+
+    # -------------------------------------------------------------------- CLI
+
+    def _run(self, *argv):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            try:
+                self.cli.run(list(argv))
+                code = 0
+            except SystemExit as e:
+                code = e.code
+        return code, out.getvalue()
+
+    def test_cli_contract_used_by_scripts(self):
+        a, gone = self.temp_dir / "wt-a", self.temp_dir / "gone"
+        a.mkdir()
+        self._registry({"proj": {str(a): 3, str(gone): 4}})
+        self.assertEqual(
+            self._run("ports", "free", f"--path={self.temp_dir / 'x'}", "--missing-ok")[0], 0
+        )
+        self.assertEqual(self._run("ports", "free")[0], 1)
+        code, out = self._run("ports", "prune", "--dry-run", "--json")
+        self.assertEqual((code, json.loads(out)["freed"]), (0, [{"offset": 4, "path": str(gone)}]))
+        self.assertEqual(self._run("ports", "free", f"--path={a}")[0], 0)
+        self.assertEqual(self._run("ports", "free", "4")[0], 0)
+        self.assertEqual(self._allocations(), {})
+
 
 if __name__ == "__main__":
     unittest.main()
