@@ -189,6 +189,8 @@ Manage ports:
 ```bash
 cproj ports list       # Show allocations
 cproj ports free 5     # Free offset 5
+cproj ports free --path ~/.cache/cproj-workspaces/app_feat/x_20260101_120000 --missing-ok
+cproj ports prune      # Free slots of worktrees deleted by hand (--dry-run, --json)
 ```
 
 ## Status & Cleanup

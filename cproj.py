@@ -264,14 +264,25 @@ class PortRegistry:
         if project_name not in self._registry:
             return False
 
-        worktree_key = str(worktree_path.resolve())
+        key = self.key_for(project_name, worktree_path)
+        return key is not None and self.deallocate_key(project_name, key)
 
-        if worktree_key in self._registry[project_name]:
-            del self._registry[project_name][worktree_key]
-            self._save_registry()
-            return True
+    def key_for(self, project_name: str, worktree_path: Path) -> Optional[str]:
+        """The registry key for a worktree path, as given or resolved, if allocated"""
+        allocations = self._registry.get(project_name, {})
+        for key in (str(worktree_path), str(worktree_path.resolve())):
+            if key in allocations:
+                return key
+        return None
 
-        return False
+    def deallocate_key(self, project_name: str, key: str) -> bool:
+        """Deallocate the slot stored under an exact registry key"""
+        allocations = self._registry.get(project_name, {})
+        if key not in allocations:
+            return False
+        del allocations[key]
+        self._save_registry()
+        return True
 
     def get_offset(self, project_name: str, worktree_path: Path) -> Optional[int]:
         """Get port offset for a worktree"""
@@ -3120,15 +3131,44 @@ class CprojCLI:
         )
 
         # ports free
-        free_parser = ports_sub.add_parser("free", help="Free a port offset")
+        free_parser = ports_sub.add_parser(
+            "free", help="Free a port offset, or a worktree's slot with --path"
+        )
         free_parser.add_argument(
             "offset",
             type=int,
+            nargs="?",
             help="Port offset to free",
+        )
+        free_parser.add_argument(
+            "--path",
+            type=Path,
+            help="Free the slot allocated to this worktree path instead of an offset",
+        )
+        free_parser.add_argument(
+            "--missing-ok",
+            action="store_true",
+            help="Succeed without changes when no slot matches",
         )
         free_parser.add_argument(
             "--project",
             help="Project name (default: current project)",
+        )
+
+        # ports prune
+        prune_parser = ports_sub.add_parser(
+            "prune",
+            help="Free slots whose worktree is gone (path missing and not a registered worktree)",
+        )
+        prune_parser.add_argument(
+            "--dry-run",
+            action="store_true",
+            help="Report what would be freed without freeing it",
+        )
+        prune_parser.add_argument(
+            "--json",
+            action="store_true",
+            help="Print the result as JSON",
         )
 
         return parser
@@ -3206,6 +3246,8 @@ class CprojCLI:
                     self.cmd_ports_allocate(parsed_args)
                 elif parsed_args.ports_command == "free":
                     self.cmd_ports_free(parsed_args)
+                elif parsed_args.ports_command == "prune":
+                    self.cmd_ports_prune(parsed_args)
                 else:
                     # Show ports help when no subcommand given
                     parser.parse_args(["ports", "--help"])
@@ -6525,14 +6567,7 @@ echo "🔗 Installing MCP servers..."
         """List port allocations"""
         port_registry = PortRegistry()
 
-        # Determine project name
-        project_name = args.project
-        if not project_name:
-            # Try to get from current directory
-            repo_path = self._find_git_root(Path.cwd())
-            if repo_path:
-                project_config = ProjectConfig(repo_path)
-                project_name = project_config.get_project_name()
+        project_name = args.project or self._current_project_name()
 
         # Get allocations
         allocations = port_registry.list_allocations(project_name)
@@ -6573,16 +6608,10 @@ echo "🔗 Installing MCP servers..."
         worktree_path = args.path if args.path else Path.cwd()
         worktree_path = worktree_path.absolute()
 
-        # Find git root
-        repo_path = self._find_git_root(worktree_path)
+        # Main repo (followed from .agent.json when inside a cproj worktree)
+        repo_path = self._main_repo(worktree_path)
         if not repo_path:
             raise CprojError(f"Not in a git repository: {worktree_path}")
-
-        # Check if we're in a worktree - if so, get main repo path from .agent.json
-        agent_json_path = repo_path / ".cproj" / ".agent.json"
-        if agent_json_path.exists():
-            agent_json = AgentJson(repo_path)
-            repo_path = Path(agent_json.data["project"]["repo_path"])
 
         # Get project config (from main repo if we're in a worktree)
         project_config = ProjectConfig(repo_path)
@@ -6672,52 +6701,100 @@ echo "🔗 Installing MCP servers..."
         print(f"   Path: {worktree_path}")
         print(f"   Base port: {base_port}")
 
+    def _main_repo(self, start: Path) -> Optional[Path]:
+        """The main repo for a path, following a cproj worktree's .agent.json"""
+        repo_path = self._find_git_root(start)
+        if not repo_path:
+            return None
+        agent_json_path = repo_path / ".cproj" / ".agent.json"
+        if agent_json_path.exists():
+            repo_path = Path(AgentJson(repo_path).data["project"]["repo_path"])
+        return repo_path
+
+    def _current_project_name(self) -> Optional[str]:
+        """Project name of the repository containing the current directory"""
+        repo_path = self._main_repo(Path.cwd())
+        return ProjectConfig(repo_path).get_project_name() if repo_path else None
+
     def cmd_ports_free(self, args):
-        """Free a port offset"""
-        # Determine project name
-        project_name = args.project
+        """Free a port offset, or the slot allocated to a worktree path"""
+        if (args.offset is None) == (args.path is None):
+            raise CprojError("Give a port offset or --path (exactly one)")
+
+        project_name = args.project or self._current_project_name()
         if not project_name:
-            # Try to get from current directory
-            repo_path = self._find_git_root(Path.cwd())
-            if repo_path:
-                project_config = ProjectConfig(repo_path)
-                project_name = project_config.get_project_name()
-            else:
-                raise CprojError(
-                    "Could not determine project. Use --project or run from a git repository"
-                )
-
-        # Initialize port registry
-        port_registry = PortRegistry()
-
-        # Find worktree with this offset
-        allocations = port_registry.list_allocations(project_name)
-        if not allocations:
-            raise CprojError(f"No port allocations found for project: {project_name}")
-
-        worktree_path = None
-        for path, offset in allocations.items():
-            if offset == args.offset:
-                worktree_path = Path(path)
-                break
-
-        if not worktree_path:
             raise CprojError(
-                f"No allocation found for offset {args.offset} in project {project_name}"
+                "Could not determine project. Use --project or run from a git repository"
             )
 
-        # Deallocate
-        if port_registry.deallocate(project_name, worktree_path):
-            print(f"✅ Port offset {args.offset} freed successfully")
-            print(f"   Was allocated to: {worktree_path}")
+        port_registry = PortRegistry()
+        allocations = port_registry.list_allocations(project_name)
 
-            # Remove ports.env file if it exists
-            ports_env_path = worktree_path / ".cproj" / "ports.env"
-            if ports_env_path.exists():
-                ports_env_path.unlink()
-                print("   Removed ports.env file")
+        if args.path is not None:
+            key = port_registry.key_for(project_name, args.path)
+            what = f"worktree {args.path}"
         else:
-            raise CprojError(f"Failed to free port offset {args.offset}")
+            key = next((p for p, o in allocations.items() if o == args.offset), None)
+            what = f"offset {args.offset}"
+
+        if key is None:
+            if args.missing_ok:
+                print(f"No port slot allocated to {what} in project {project_name}")
+                return
+            raise CprojError(f"No allocation found for {what} in project {project_name}")
+
+        offset = allocations[key]
+        if not port_registry.deallocate_key(project_name, key):
+            raise CprojError(f"Failed to free port offset {offset}")
+
+        worktree_path = Path(key)
+        print(f"✅ Port offset {offset} freed successfully")
+        print(f"   Was allocated to: {worktree_path}")
+
+        # Remove ports.env file if it exists
+        ports_env_path = worktree_path / ".cproj" / "ports.env"
+        if ports_env_path.exists():
+            ports_env_path.unlink()
+            print("   Removed ports.env file")
+
+    def cmd_ports_prune(self, args):
+        """Free slots whose worktree no longer exists.
+
+        A slot is stale only when its path does not exist and git does not list
+        it as a worktree of this repository (a moved-but-registered worktree,
+        e.g. on an unmounted volume, keeps its slot).
+        """
+        repo_path = self._main_repo(Path.cwd())
+        if not repo_path:
+            raise CprojError("Run 'cproj ports prune' from inside the project's repository")
+        project_name = ProjectConfig(repo_path).get_project_name()
+
+        registered = set()
+        for wt in GitWorktree(repo_path).list_worktrees():
+            registered.add(wt["path"])
+            registered.add(str(Path(wt["path"]).resolve()))
+
+        port_registry = PortRegistry()
+        stale = [
+            (offset, key)
+            for key, offset in sorted(
+                port_registry.list_allocations(project_name).items(), key=lambda kv: kv[1]
+            )
+            if key not in registered and not os.path.lexists(key)
+        ]
+        freed = []
+        for offset, key in stale:
+            if args.dry_run or port_registry.deallocate_key(project_name, key):
+                freed.append({"offset": offset, "path": key})
+
+        if args.json:
+            print(json.dumps({"project": project_name, "dry_run": args.dry_run, "freed": freed}))
+            return
+        verb = "Would free" if args.dry_run else "Freed"
+        if not freed:
+            print(f"No stale port slots for project {project_name}")
+        for item in freed:
+            print(f"{verb} offset {item['offset']:2d}: {item['path']}")
 
 
 def main():
