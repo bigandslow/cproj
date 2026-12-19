@@ -2,6 +2,7 @@
 """Tests for freeing port slots by path and pruning stale slots"""
 
 import contextlib
+import fcntl
 import io
 import json
 import os
@@ -9,6 +10,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,7 +19,9 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from cproj import CprojCLI, CprojError, PortRegistry  # noqa: E402
+from cproj import CprojCLI, CprojError, PortRegistry, RegistryError  # noqa: E402
+
+REPO_ROOT = Path(__file__).parent.parent
 
 
 def _git(cwd, *args):
@@ -206,6 +211,116 @@ class TestPortsFreeAndPrune(unittest.TestCase):
         self.assertEqual(self._run("ports", "free", f"--path={a}")[0], 0)
         self.assertEqual(self._run("ports", "free", "4")[0], 0)
         self.assertEqual(self._allocations(), {})
+
+    # --------------------------------------------------------- safe registry writes
+
+    def _registry_path(self):
+        return self.home / ".config" / "cproj" / "ports.json"
+
+    def _cproj_dir_files(self):
+        return sorted(p.name for p in self._registry_path().parent.iterdir())
+
+    @unittest.skipIf(os.geteuid() == 0, "root ignores file modes")
+    def test_prune_reports_nothing_freed_when_the_registry_is_read_only(self):
+        gone = self.temp_dir / "gone"
+        self._registry({"proj": {str(gone): 3}})
+        path = self._registry_path()
+        before = path.read_bytes()
+        path.chmod(0o444)
+        self.addCleanup(path.chmod, 0o644)
+
+        code, out = self._run("ports", "prune", "--json")
+
+        self.assertEqual((code, out), (1, ""))
+        self.assertEqual(path.read_bytes(), before)
+
+    @unittest.skipIf(os.geteuid() == 0, "root ignores file modes")
+    def test_free_fails_when_the_registry_directory_is_read_only(self):
+        a = self.temp_dir / "wt-a"
+        self._registry({"proj": {str(a): 3}})
+        PortRegistry()  # creates the directory; the lock file is created on first use
+        self._registry_path().with_name("ports.json.lock").touch()
+        cproj_dir = self._registry_path().parent
+        cproj_dir.chmod(0o555)
+        self.addCleanup(cproj_dir.chmod, 0o755)
+
+        code, _ = self._run("ports", "free", f"--path={a}")
+
+        self.assertEqual(code, 1)
+        self.assertEqual(self._allocations(), {str(a): 3})
+
+    def test_corrupt_registry_is_never_saved_over(self):
+        a = self.temp_dir / "wt-a"
+        path = self._registry_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        torn = b'{"proj": {"' + str(a).encode() + b'": 3}, "other": {"/x'
+        path.write_bytes(torn)
+
+        with self.assertRaises(RegistryError) as ctx:
+            PortRegistry().allocate("proj", self.temp_dir / "wt-b", 4)
+        self.assertIn(str(path), str(ctx.exception))
+        self.assertIn("untouched", str(ctx.exception))
+        self.assertEqual(self._run("ports", "free", f"--path={a}")[0], 1)
+        self.assertEqual(self._run("ports", "prune", "--json"), (1, ""))
+        self.assertEqual(path.read_bytes(), torn)
+
+    def test_missing_registry_is_empty_and_saves_leave_no_temp_files(self):
+        registry = PortRegistry()
+        self.assertEqual(registry.list_allocations("proj"), {})
+        self.assertTrue(registry.allocate("proj", self.temp_dir / "wt-a", 1))
+        self.assertTrue(registry.allocate("proj", self.temp_dir / "wt-b", 2))
+        self.assertTrue(registry.deallocate("proj", self.temp_dir / "wt-a"))
+        self.assertEqual(self._cproj_dir_files(), ["ports.json", "ports.json.lock"])
+        self.assertEqual(self._allocations(), {str(self.temp_dir / "wt-b"): 2})
+
+    def test_failed_save_leaves_no_temp_file_and_raises(self):
+        registry = PortRegistry()
+        with patch("cproj.os.replace", side_effect=OSError("disk full")):
+            with self.assertRaises(RegistryError):
+                registry.allocate("proj", self.temp_dir / "wt-a", 1)
+        self.assertEqual(self._cproj_dir_files(), ["ports.json.lock"])
+
+    def _start_allocator(self, tag, count, first_offset, wait_for=None):
+        """A separate cproj process allocating `count` slots in a row"""
+        source = f"""
+            import os, sys, time
+            from pathlib import Path
+            sys.path.insert(0, {str(REPO_ROOT)!r})
+            from cproj import PortRegistry
+            go = {str(wait_for) if wait_for else ""!r}
+            while go and not os.path.exists(go):
+                time.sleep(0.001)
+            for i in range({count}):
+                PortRegistry().allocate("proj", Path("/nowhere/{tag}-%d" % i), {first_offset} + i)
+            """
+        script = textwrap.dedent(source)
+        env = dict(os.environ, HOME=str(self.home))
+        return subprocess.Popen([sys.executable, "-c", script], env=env)
+
+    def test_a_writer_waits_for_the_registry_lock(self):
+        PortRegistry()
+        lock_path = self._registry_path().with_name("ports.json.lock")
+        with open(lock_path, "a") as held:
+            fcntl.flock(held.fileno(), fcntl.LOCK_EX)
+            child = self._start_allocator("held", 1, 7)
+            time.sleep(1.0)
+            self.assertIsNone(child.poll(), "writer finished while another held the lock")
+            self.assertFalse(self._registry_path().exists())
+            fcntl.flock(held.fileno(), fcntl.LOCK_UN)
+        self.assertEqual(child.wait(timeout=30), 0)
+        self.assertEqual(self._allocations(), {"/nowhere/held-0": 7})
+
+    def test_concurrent_writers_lose_no_updates(self):
+        PortRegistry()
+        go = self.temp_dir / "go"
+        count = 60
+        writers = [
+            self._start_allocator("a", count, 0, wait_for=go),
+            self._start_allocator("b", count, 1000, wait_for=go),
+        ]
+        go.touch()
+        self.assertEqual([w.wait(timeout=120) for w in writers], [0, 0])
+        self.assertEqual(len(self._allocations()), 2 * count)
 
 
 if __name__ == "__main__":
