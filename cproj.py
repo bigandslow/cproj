@@ -334,11 +334,11 @@ class PortRegistry:
 
     def deallocate(self, project_name: str, worktree_path: Path) -> bool:
         """Deallocate port offset for a worktree"""
-        if project_name not in self._registry:
-            return False
-
-        key = self.key_for(project_name, worktree_path)
-        return key is not None and self.deallocate_key(project_name, key)
+        # Look the key up in the fresh, strictly-read registry, not the
+        # snapshot taken at construction
+        with self.locked():
+            key = self.key_for(project_name, worktree_path)
+            return key is not None and self.deallocate_key(project_name, key)
 
     def key_for(self, project_name: str, worktree_path: Path) -> Optional[str]:
         """The registry key for a worktree path, as given or resolved, if allocated"""
@@ -4703,10 +4703,27 @@ echo "🔗 Installing MCP servers..."
             )
         print(f"🗑️  Removing existing worktree {existing}")
         git.remove_worktree(existing, force=True)
-        if project_config.is_feature_enabled("port_allocation"):
+        self._free_port_slot(project_config.repo_path, existing)
+
+    def _free_port_slot(self, repo_path: Path, worktree_path: Path) -> bool:
+        """Free a removed worktree's port slot, if the project allocates ports.
+
+        The worktree is already gone, so a registry failure only warns: the
+        slot stays allocated until `cproj ports prune` reclaims it.
+        """
+        project_config = ProjectConfig(repo_path)
+        if not project_config.is_feature_enabled("port_allocation"):
+            return False
+        try:
             # Port slots are keyed by the configured project name, which can
             # differ from the repo directory name
-            PortRegistry().deallocate(project_config.get_project_name(), existing)
+            return PortRegistry().deallocate(project_config.get_project_name(), worktree_path)
+        except RegistryError as e:
+            print(
+                f"⚠️  Worktree removed; port slot not freed ({e}). "
+                "Run 'cproj ports prune' to reclaim it."
+            )
+            return False
 
     def _setup_worktree(
         self,
@@ -5369,13 +5386,8 @@ echo "🔗 Installing MCP servers..."
             if not args.keep_worktree:
                 branch_name = git.remove_worktree_and_branch(worktree_path, force=True)
 
-                # Deallocate port if port allocation is enabled
-                project_config = ProjectConfig(repo_path)
-                if project_config.is_feature_enabled("port_allocation"):
-                    port_registry = PortRegistry()
-                    project_name = project_config.get_project_name()
-                    if port_registry.deallocate(project_name, worktree_path):
-                        print("📡 Port offset deallocated")
+                if self._free_port_slot(repo_path, worktree_path):
+                    print("📡 Port offset deallocated")
 
                 if branch_name:
                     print(f"Removed worktree and branch '{branch_name}': {worktree_path}")
@@ -5788,12 +5800,7 @@ echo "🔗 Installing MCP servers..."
                                         wt_path, force=args.force
                                     )
 
-                                    # Deallocate port if enabled
-                                    project_config = ProjectConfig(repo_path)
-                                    if project_config.is_feature_enabled("port_allocation"):
-                                        port_registry = PortRegistry()
-                                        project_name = project_config.get_project_name()
-                                        port_registry.deallocate(project_name, wt_path)
+                                    self._free_port_slot(repo_path, wt_path)
 
                                     if branch_name:
                                         print(
@@ -5861,18 +5868,7 @@ echo "🔗 Installing MCP servers..."
                                                         force=True,
                                                     )
 
-                                                    # Deallocate port if enabled
-                                                    project_config = ProjectConfig(repo_path)
-                                                    if project_config.is_feature_enabled(
-                                                        "port_allocation"
-                                                    ):
-                                                        port_registry = PortRegistry()
-                                                        project_name = (
-                                                            project_config.get_project_name()
-                                                        )
-                                                        port_registry.deallocate(
-                                                            project_name, wt_path
-                                                        )
+                                                    self._free_port_slot(repo_path, wt_path)
 
                                                     if branch_name:
                                                         print(
@@ -6054,12 +6050,7 @@ echo "🔗 Installing MCP servers..."
                     try:
                         branch_name = git.remove_worktree_and_branch(path, force=args.force)
 
-                        # Deallocate port if enabled
-                        project_config = ProjectConfig(repo_path)
-                        if project_config.is_feature_enabled("port_allocation"):
-                            port_registry = PortRegistry()
-                            project_name = project_config.get_project_name()
-                            port_registry.deallocate(project_name, path)
+                        self._free_port_slot(repo_path, path)
 
                         if branch_name:
                             print(f"Removed: {path} and branch '{branch_name}'")
@@ -6104,12 +6095,7 @@ echo "🔗 Installing MCP servers..."
                                             path, force=True
                                         )
 
-                                        # Deallocate port if enabled
-                                        project_config = ProjectConfig(repo_path)
-                                        if project_config.is_feature_enabled("port_allocation"):
-                                            port_registry = PortRegistry()
-                                            project_name = project_config.get_project_name()
-                                            port_registry.deallocate(project_name, path)
+                                        self._free_port_slot(repo_path, path)
 
                                         if branch_name:
                                             print(
