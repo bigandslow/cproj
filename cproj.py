@@ -6,6 +6,8 @@ worktrees
 """
 
 import argparse
+import contextlib
+import fcntl
 import getpass
 import hashlib
 import json
@@ -23,7 +25,7 @@ import webbrowser
 import yaml
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Optional, Any, Sequence, Tuple
+from typing import Dict, Iterator, List, Optional, Any, Sequence, Tuple
 
 # Setup logging
 logger = logging.getLogger("cproj")
@@ -201,32 +203,102 @@ class Config:
         self.save()
 
 
+class RegistryError(CprojError):
+    """The port registry could not be read or written safely"""
+
+
 class PortRegistry:
-    """Manage port offset allocations across worktrees"""
+    """Manage port offset allocations across worktrees.
+
+    Every change is a load-modify-save done under an exclusive flock on a
+    sidecar lock file, so concurrent cproj processes (an interactive
+    `w create` and an unattended `ports prune`) never drop each other's
+    changes. Saves go through a temp file and os.replace, so readers never see
+    a torn file and take no lock. A registry that cannot be read is never
+    saved over.
+    """
 
     def __init__(self):
         self.registry_path = Path.home() / ".config" / "cproj" / "ports.json"
+        self.lock_path = self.registry_path.with_name(self.registry_path.name + ".lock")
         self.registry_path.parent.mkdir(parents=True, exist_ok=True)
-        self._registry: Dict[str, Dict[str, int]] = self._load_registry()
+        self._lock_depth = 0
+        try:
+            self._registry: Dict[str, Dict[str, int]] = self._load_registry()
+        except RegistryError as e:
+            # Read-only callers keep working; any save reloads strictly and refuses
+            logger.warning(str(e))
+            self._registry = {}
 
     def _load_registry(self) -> Dict[str, Dict[str, int]]:
-        """Load port registry from disk"""
-        if not self.registry_path.exists():
-            return {}
+        """Load port registry from disk; a missing file is an empty registry"""
         try:
             with open(self.registry_path) as f:
-                return json.load(f)
-        except (json.JSONDecodeError, OSError) as e:
-            logger.warning(f"Failed to load port registry: {e}")
+                data = json.load(f)
+        except FileNotFoundError:
             return {}
+        except (ValueError, OSError) as e:
+            raise RegistryError(
+                f"Cannot read port registry {self.registry_path} ({e}); "
+                "it was left untouched. Fix or remove it and retry."
+            ) from e
+        if not isinstance(data, dict):
+            raise RegistryError(
+                f"Port registry {self.registry_path} is not a JSON object; "
+                "it was left untouched. Fix or remove it and retry."
+            )
+        return data
 
     def _save_registry(self):
-        """Save port registry to disk"""
+        """Atomically replace the registry file; raise RegistryError on failure"""
+        path = self.registry_path
+        tmp_name = None
         try:
-            with open(self.registry_path, "w") as f:
+            if path.exists() and not os.access(path, os.W_OK):
+                raise PermissionError(f"{path} is read-only")
+            fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+            with os.fdopen(fd, "w") as f:
                 json.dump(self._registry, f, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            if path.exists():
+                os.chmod(tmp_name, path.stat().st_mode & 0o777)
+            os.replace(tmp_name, path)
+            tmp_name = None
         except OSError as e:
-            logger.warning(f"Failed to save port registry: {e}")
+            raise RegistryError(f"Failed to save port registry {path}: {e}") from e
+        finally:
+            if tmp_name is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_name)
+
+    @contextlib.contextmanager
+    def locked(self) -> Iterator[None]:
+        """Hold the registry lock and work on a fresh read of the file.
+
+        Re-entrant within one PortRegistry: a nested use neither re-locks
+        (a second flock on a new fd would deadlock) nor reloads.
+        """
+        if self._lock_depth:
+            self._lock_depth += 1
+            try:
+                yield
+            finally:
+                self._lock_depth -= 1
+            return
+        try:
+            lock_file = open(self.lock_path, "a")
+        except OSError as e:
+            raise RegistryError(f"Cannot open port registry lock {self.lock_path}: {e}") from e
+        with lock_file:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            self._lock_depth = 1
+            try:
+                self._registry = self._load_registry()
+                yield
+            finally:
+                self._lock_depth = 0
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
     def get_next_available_offset(self, project_name: str, max_slots: int = 99) -> Optional[int]:
         """Get next available port offset for a project"""
@@ -244,28 +316,29 @@ class PortRegistry:
 
     def allocate(self, project_name: str, worktree_path: Path, offset: int) -> bool:
         """Allocate a port offset for a worktree"""
-        if project_name not in self._registry:
-            self._registry[project_name] = {}
+        with self.locked():
+            if project_name not in self._registry:
+                self._registry[project_name] = {}
 
-        worktree_key = str(worktree_path.resolve())
+            worktree_key = str(worktree_path.resolve())
 
-        # Check if offset is already taken by another worktree
-        for path, existing_offset in self._registry[project_name].items():
-            if existing_offset == offset and path != worktree_key:
-                logger.warning(f"Offset {offset} already allocated to {path}")
-                return False
+            # Check if offset is already taken by another worktree
+            for path, existing_offset in self._registry[project_name].items():
+                if existing_offset == offset and path != worktree_key:
+                    logger.warning(f"Offset {offset} already allocated to {path}")
+                    return False
 
-        self._registry[project_name][worktree_key] = offset
-        self._save_registry()
-        return True
+            self._registry[project_name][worktree_key] = offset
+            self._save_registry()
+            return True
 
     def deallocate(self, project_name: str, worktree_path: Path) -> bool:
         """Deallocate port offset for a worktree"""
-        if project_name not in self._registry:
-            return False
-
-        key = self.key_for(project_name, worktree_path)
-        return key is not None and self.deallocate_key(project_name, key)
+        # Look the key up in the fresh, strictly-read registry, not the
+        # snapshot taken at construction
+        with self.locked():
+            key = self.key_for(project_name, worktree_path)
+            return key is not None and self.deallocate_key(project_name, key)
 
     def key_for(self, project_name: str, worktree_path: Path) -> Optional[str]:
         """The registry key for a worktree path, as given or resolved, if allocated"""
@@ -277,12 +350,23 @@ class PortRegistry:
 
     def deallocate_key(self, project_name: str, key: str) -> bool:
         """Deallocate the slot stored under an exact registry key"""
-        allocations = self._registry.get(project_name, {})
-        if key not in allocations:
-            return False
-        del allocations[key]
-        self._save_registry()
-        return True
+        return bool(self.deallocate_keys(project_name, [key]))
+
+    def deallocate_keys(self, project_name: str, keys: Sequence[str]) -> List[str]:
+        """Deallocate the slots stored under exact registry keys in one save.
+
+        Returns the keys actually freed; raises RegistryError (freeing none)
+        if the save fails.
+        """
+        with self.locked():
+            allocations = self._registry.get(project_name, {})
+            freed = [key for key in keys if key in allocations]
+            if not freed:
+                return []
+            for key in freed:
+                del allocations[key]
+            self._save_registry()
+            return freed
 
     def get_offset(self, project_name: str, worktree_path: Path) -> Optional[int]:
         """Get port offset for a worktree"""
@@ -4327,19 +4411,22 @@ echo "🔗 Installing MCP servers..."
         base_port = project_config.get_base_port()
 
         # Reuse this worktree's offset if it already has one (resumed setup),
-        # otherwise take the next available slot
-        offset = port_registry.get_offset(project_name, worktree_path)
-        if offset is None:
-            offset = port_registry.get_next_available_offset(project_name, max_slots)
+        # otherwise take the next available slot. Pick and allocate under one
+        # lock so a concurrent create can't take the same slot.
+        with port_registry.locked():
+            offset = port_registry.get_offset(project_name, worktree_path)
+            if offset is None:
+                offset = port_registry.get_next_available_offset(project_name, max_slots)
+            allocated = offset is not None and port_registry.allocate(
+                project_name, worktree_path, offset
+            )
 
         if offset is None:
             print(f"⚠️  Warning: All port slots (0-{max_slots}) are allocated!")
             print("   Run 'cproj cleanup' to free up unused worktrees")
-        else:
-            # Allocate port offset
-            if port_registry.allocate(project_name, worktree_path, offset):
-                env_setup = EnvironmentSetup(worktree_path)
-                env_setup.write_ports_env(offset, base_port)
+        elif allocated:
+            env_setup = EnvironmentSetup(worktree_path)
+            env_setup.write_ports_env(offset, base_port)
 
     def cmd_worktree_create(self, args):
         """Create worktree"""
@@ -4616,10 +4703,27 @@ echo "🔗 Installing MCP servers..."
             )
         print(f"🗑️  Removing existing worktree {existing}")
         git.remove_worktree(existing, force=True)
-        if project_config.is_feature_enabled("port_allocation"):
+        self._free_port_slot(project_config.repo_path, existing)
+
+    def _free_port_slot(self, repo_path: Path, worktree_path: Path) -> bool:
+        """Free a removed worktree's port slot, if the project allocates ports.
+
+        The worktree is already gone, so a registry failure only warns: the
+        slot stays allocated until `cproj ports prune` reclaims it.
+        """
+        project_config = ProjectConfig(repo_path)
+        if not project_config.is_feature_enabled("port_allocation"):
+            return False
+        try:
             # Port slots are keyed by the configured project name, which can
             # differ from the repo directory name
-            PortRegistry().deallocate(project_config.get_project_name(), existing)
+            return PortRegistry().deallocate(project_config.get_project_name(), worktree_path)
+        except RegistryError as e:
+            print(
+                f"⚠️  Worktree removed; port slot not freed ({e}). "
+                "Run 'cproj ports prune' to reclaim it."
+            )
+            return False
 
     def _setup_worktree(
         self,
@@ -5282,13 +5386,8 @@ echo "🔗 Installing MCP servers..."
             if not args.keep_worktree:
                 branch_name = git.remove_worktree_and_branch(worktree_path, force=True)
 
-                # Deallocate port if port allocation is enabled
-                project_config = ProjectConfig(repo_path)
-                if project_config.is_feature_enabled("port_allocation"):
-                    port_registry = PortRegistry()
-                    project_name = project_config.get_project_name()
-                    if port_registry.deallocate(project_name, worktree_path):
-                        print("📡 Port offset deallocated")
+                if self._free_port_slot(repo_path, worktree_path):
+                    print("📡 Port offset deallocated")
 
                 if branch_name:
                     print(f"Removed worktree and branch '{branch_name}': {worktree_path}")
@@ -5701,12 +5800,7 @@ echo "🔗 Installing MCP servers..."
                                         wt_path, force=args.force
                                     )
 
-                                    # Deallocate port if enabled
-                                    project_config = ProjectConfig(repo_path)
-                                    if project_config.is_feature_enabled("port_allocation"):
-                                        port_registry = PortRegistry()
-                                        project_name = project_config.get_project_name()
-                                        port_registry.deallocate(project_name, wt_path)
+                                    self._free_port_slot(repo_path, wt_path)
 
                                     if branch_name:
                                         print(
@@ -5774,18 +5868,7 @@ echo "🔗 Installing MCP servers..."
                                                         force=True,
                                                     )
 
-                                                    # Deallocate port if enabled
-                                                    project_config = ProjectConfig(repo_path)
-                                                    if project_config.is_feature_enabled(
-                                                        "port_allocation"
-                                                    ):
-                                                        port_registry = PortRegistry()
-                                                        project_name = (
-                                                            project_config.get_project_name()
-                                                        )
-                                                        port_registry.deallocate(
-                                                            project_name, wt_path
-                                                        )
+                                                    self._free_port_slot(repo_path, wt_path)
 
                                                     if branch_name:
                                                         print(
@@ -5967,12 +6050,7 @@ echo "🔗 Installing MCP servers..."
                     try:
                         branch_name = git.remove_worktree_and_branch(path, force=args.force)
 
-                        # Deallocate port if enabled
-                        project_config = ProjectConfig(repo_path)
-                        if project_config.is_feature_enabled("port_allocation"):
-                            port_registry = PortRegistry()
-                            project_name = project_config.get_project_name()
-                            port_registry.deallocate(project_name, path)
+                        self._free_port_slot(repo_path, path)
 
                         if branch_name:
                             print(f"Removed: {path} and branch '{branch_name}'")
@@ -6017,12 +6095,7 @@ echo "🔗 Installing MCP servers..."
                                             path, force=True
                                         )
 
-                                        # Deallocate port if enabled
-                                        project_config = ProjectConfig(repo_path)
-                                        if project_config.is_feature_enabled("port_allocation"):
-                                            port_registry = PortRegistry()
-                                            project_name = project_config.get_project_name()
-                                            port_registry.deallocate(project_name, path)
+                                        self._free_port_slot(repo_path, path)
 
                                         if branch_name:
                                             print(
@@ -6655,43 +6728,43 @@ echo "🔗 Installing MCP servers..."
         max_slots = project_config.get_max_slots()
         base_port = project_config.get_base_port()
 
-        # Initialize port registry
+        # Initialize port registry; check, pick and allocate under one lock
         port_registry = PortRegistry()
+        with port_registry.locked():
+            # Check if already allocated
+            existing_offset = port_registry.get_offset(project_name, worktree_path)
+            if existing_offset is not None:
+                print(f"⚠️  Worktree already has port offset {existing_offset}")
+                print(f"   Path: {worktree_path}")
+                print(f"   Base port: {base_port}")
+                return
 
-        # Check if already allocated
-        existing_offset = port_registry.get_offset(project_name, worktree_path)
-        if existing_offset is not None:
-            print(f"⚠️  Worktree already has port offset {existing_offset}")
-            print(f"   Path: {worktree_path}")
-            print(f"   Base port: {base_port}")
-            return
+            # Determine offset to allocate
+            if args.offset is not None:
+                # Use specific offset if provided
+                offset = args.offset
+                if offset < 0 or offset > max_slots:
+                    raise CprojError(f"Offset must be between 0 and {max_slots}")
 
-        # Determine offset to allocate
-        if args.offset is not None:
-            # Use specific offset if provided
-            offset = args.offset
-            if offset < 0 or offset > max_slots:
-                raise CprojError(f"Offset must be between 0 and {max_slots}")
+                # Check if offset is already allocated
+                allocations = port_registry.list_allocations(project_name)
+                if allocations and offset in allocations.values():
+                    # Find which worktree has this offset
+                    for path, off in allocations.items():
+                        if off == offset:
+                            raise CprojError(f"Offset {offset} is already allocated to: {path}")
+            else:
+                # Auto-assign next available
+                offset = port_registry.get_next_available_offset(project_name, max_slots)
+                if offset is None:
+                    raise CprojError(
+                        f"All port slots (0-{max_slots}) are allocated! "
+                        "Run 'cproj cleanup' to free up unused worktrees"
+                    )
 
-            # Check if offset is already allocated
-            allocations = port_registry.list_allocations(project_name)
-            if allocations and offset in allocations.values():
-                # Find which worktree has this offset
-                for path, off in allocations.items():
-                    if off == offset:
-                        raise CprojError(f"Offset {offset} is already allocated to: {path}")
-        else:
-            # Auto-assign next available
-            offset = port_registry.get_next_available_offset(project_name, max_slots)
-            if offset is None:
-                raise CprojError(
-                    f"All port slots (0-{max_slots}) are allocated! "
-                    "Run 'cproj cleanup' to free up unused worktrees"
-                )
-
-        # Allocate the port
-        if not port_registry.allocate(project_name, worktree_path, offset):
-            raise CprojError(f"Failed to allocate port offset {offset}")
+            # Allocate the port
+            if not port_registry.allocate(project_name, worktree_path, offset):
+                raise CprojError(f"Failed to allocate port offset {offset}")
 
         # Write ports.env file
         env_setup = EnvironmentSetup(worktree_path)
@@ -6728,24 +6801,25 @@ echo "🔗 Installing MCP servers..."
             )
 
         port_registry = PortRegistry()
-        allocations = port_registry.list_allocations(project_name)
+        with port_registry.locked():
+            allocations = port_registry.list_allocations(project_name)
 
-        if args.path is not None:
-            key = port_registry.key_for(project_name, args.path)
-            what = f"worktree {args.path}"
-        else:
-            key = next((p for p, o in allocations.items() if o == args.offset), None)
-            what = f"offset {args.offset}"
+            if args.path is not None:
+                key = port_registry.key_for(project_name, args.path)
+                what = f"worktree {args.path}"
+            else:
+                key = next((p for p, o in allocations.items() if o == args.offset), None)
+                what = f"offset {args.offset}"
 
-        if key is None:
-            if args.missing_ok:
-                print(f"No port slot allocated to {what} in project {project_name}")
-                return
-            raise CprojError(f"No allocation found for {what} in project {project_name}")
+            if key is None:
+                if args.missing_ok:
+                    print(f"No port slot allocated to {what} in project {project_name}")
+                    return
+                raise CprojError(f"No allocation found for {what} in project {project_name}")
 
-        offset = allocations[key]
-        if not port_registry.deallocate_key(project_name, key):
-            raise CprojError(f"Failed to free port offset {offset}")
+            offset = allocations[key]
+            if not port_registry.deallocate_key(project_name, key):
+                raise CprojError(f"Failed to free port offset {offset}")
 
         worktree_path = Path(key)
         print(f"✅ Port offset {offset} freed successfully")
@@ -6774,18 +6848,22 @@ echo "🔗 Installing MCP servers..."
             registered.add(wt["path"])
             registered.add(str(Path(wt["path"]).resolve()))
 
+        # One transaction: all stale slots are freed in a single save, or none
+        # are (a failed save raises, so nothing is reported as freed)
         port_registry = PortRegistry()
-        stale = [
-            (offset, key)
-            for key, offset in sorted(
-                port_registry.list_allocations(project_name).items(), key=lambda kv: kv[1]
-            )
-            if key not in registered and not os.path.lexists(key)
-        ]
-        freed = []
-        for offset, key in stale:
-            if args.dry_run or port_registry.deallocate_key(project_name, key):
-                freed.append({"offset": offset, "path": key})
+        with port_registry.locked():
+            stale = [
+                (offset, key)
+                for key, offset in sorted(
+                    port_registry.list_allocations(project_name).items(), key=lambda kv: kv[1]
+                )
+                if key not in registered and not os.path.lexists(key)
+            ]
+            if args.dry_run:
+                gone = {key for _, key in stale}
+            else:
+                gone = set(port_registry.deallocate_keys(project_name, [k for _, k in stale]))
+        freed = [{"offset": offset, "path": key} for offset, key in stale if key in gone]
 
         if args.json:
             print(json.dumps({"project": project_name, "dry_run": args.dry_run, "freed": freed}))
