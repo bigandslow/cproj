@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Tests for sync-env worktree detection when .cproj/.agent.json is missing"""
 
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -171,7 +173,7 @@ class TestPushToAllWorktreesStaysInTempRoot(unittest.TestCase):
             _git(self.repo_dir, "worktree", "add", "-b", branch, str(path))
             (path / ".cproj").mkdir()
             (path / ".cproj" / ".agent.json").write_text(
-                json.dumps({"workspace": {"repo_path": str(self.repo_dir)}})
+                json.dumps({"project": {"repo_path": str(self.repo_dir)}})
             )
             (path / ".env.local").write_text("KEEP=worktree\n")
 
@@ -184,7 +186,8 @@ class TestPushToAllWorktreesStaysInTempRoot(unittest.TestCase):
         os.chdir(self.original_cwd)
         shutil.rmtree(self.temp_dir)
 
-    def test_only_worktrees_inside_temp_root_are_updated(self):
+    def _push_all(self):
+        """Run the push and return what it printed"""
         args = SimpleNamespace(
             keys="NEW_KEY",
             force=True,
@@ -196,9 +199,15 @@ class TestPushToAllWorktreesStaysInTempRoot(unittest.TestCase):
             backup=True,
             file=None,
         )
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.cli.cmd_sync_env(args)
+        return out.getvalue()
 
-        self.cli.cmd_sync_env(args)
+    def test_only_worktrees_inside_temp_root_are_updated(self):
+        output = self._push_all()
 
+        self.assertIn(str(self.outside), output, "the skipped worktree was not reported")
         self.assertIn("NEW_KEY=from-main", (self.inside / ".env.local").read_text())
         self.assertEqual((self.outside / ".env.local").read_text(), "KEEP=worktree\n")
         self.assertEqual(
@@ -206,6 +215,15 @@ class TestPushToAllWorktreesStaysInTempRoot(unittest.TestCase):
             [".env.local"],
             "a backup was written into the worktree outside temp_root",
         )
+
+    def test_temp_root_through_a_symlink_still_matches(self):
+        link = self.temp_dir / "link"
+        link.symlink_to(self.temp_root)
+        self.cli.config._config = {"temp_root": str(link)}
+
+        self._push_all()
+
+        self.assertIn("NEW_KEY=from-main", (self.inside / ".env.local").read_text())
 
 
 if __name__ == "__main__":

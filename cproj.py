@@ -3180,7 +3180,8 @@ class CprojCLI:
         sync_env_parser.add_argument(
             "--all-worktrees",
             action="store_true",
-            help="Push to all worktrees (requires --push from main repo)",
+            help="Push to all worktrees inside the configured temp_root; "
+            "others are listed and skipped (requires --push from main repo)",
         )
 
         # config command

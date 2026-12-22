@@ -230,7 +230,7 @@ cproj sync-env --keys API_KEY,SECRET_TOKEN
 # Push from main to current worktree
 cproj sync-env --push
 
-# Push specific keys to ALL worktrees (e.g., rotate secrets)
+# Push specific keys to all worktrees inside temp_root (e.g., rotate secrets)
 cproj sync-env --push --keys API_KEY,SECRET_TOKEN --all-worktrees
 
 # Preview changes first
@@ -240,7 +240,7 @@ cproj sync-env --push --keys API_KEY --all-worktrees --dry-run
 Options:
 - `--push` - Push from main to worktree (default: pull from worktree to main)
 - `--keys KEY1,KEY2` - Sync only specific variables
-- `--all-worktrees` - Push to all managed worktrees (requires --push)
+- `--all-worktrees` - Push to all managed worktrees inside the configured `temp_root`; others are listed and skipped (requires --push)
 - `--file .env.local` - Sync only a specific file
 - `--backup` - Create backup before overwriting
 - `--dry-run` - Preview changes without applying
