@@ -283,6 +283,9 @@ class TestWorktreeExclude(unittest.TestCase):
 
     def test_cleanup_removes_old_worktrees_but_not_excluded_ones(self):
         self._exclude([str(self.quarantine)])
+        gone = self.temp_dir / "gone"  # deleted by hand, still registered
+        _git(self.repo_dir, "worktree", "add", "-b", "feat/gone", str(gone))
+        shutil.rmtree(gone)
         args = SimpleNamespace(
             repo=None,
             older_than=30,
