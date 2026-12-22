@@ -143,5 +143,70 @@ class TestSyncEnvWorktreeDetection(unittest.TestCase):
         self.assertFalse((self.worktree_dir / "post-sync-ran").exists())
 
 
+class TestPushToAllWorktreesStaysInTempRoot(unittest.TestCase):
+    """`sync-env --push --all-worktrees` must not write into a worktree that was
+    moved out of temp_root (e.g. a cleanup tool's quarantine): it is still a
+    registered git worktree with its .agent.json, and the env files and backups
+    written there blocked that tool from deleting it."""
+
+    def setUp(self):
+        self.temp_dir = Path(tempfile.mkdtemp()).resolve()
+        self.repo_dir = self.temp_dir / "proj"
+        self.repo_dir.mkdir()
+        _git(self.repo_dir, "init")
+        _git(self.repo_dir, "config", "user.email", "test@example.com")
+        _git(self.repo_dir, "config", "user.name", "Test User")
+        _git(self.repo_dir, "config", "commit.gpgsign", "false")
+        (self.repo_dir / "README.md").write_text("# Test")
+        _git(self.repo_dir, "add", "README.md")
+        _git(self.repo_dir, "commit", "-m", "init")
+        _git(self.repo_dir, "branch", "-M", "main")
+        (self.repo_dir / ".env.local").write_text("NEW_KEY=from-main\n")
+
+        self.temp_root = self.temp_dir / "workspaces"
+        self.inside = self.temp_root / "proj_feat" / "inside"
+        self.outside = self.temp_dir / "quarantine" / "outside"
+        for path, branch in ((self.inside, "feat/inside"), (self.outside, "feat/outside")):
+            path.parent.mkdir(parents=True)
+            _git(self.repo_dir, "worktree", "add", "-b", branch, str(path))
+            (path / ".cproj").mkdir()
+            (path / ".cproj" / ".agent.json").write_text(
+                json.dumps({"workspace": {"repo_path": str(self.repo_dir)}})
+            )
+            (path / ".env.local").write_text("KEEP=worktree\n")
+
+        self.cli = CprojCLI()
+        self.cli.config._config = {"temp_root": str(self.temp_root)}
+        self.original_cwd = Path.cwd()
+        os.chdir(self.repo_dir)
+
+    def tearDown(self):
+        os.chdir(self.original_cwd)
+        shutil.rmtree(self.temp_dir)
+
+    def test_only_worktrees_inside_temp_root_are_updated(self):
+        args = SimpleNamespace(
+            keys="NEW_KEY",
+            force=True,
+            interactive=False,
+            pull=False,
+            push=True,
+            all_worktrees=True,
+            dry_run=False,
+            backup=True,
+            file=None,
+        )
+
+        self.cli.cmd_sync_env(args)
+
+        self.assertIn("NEW_KEY=from-main", (self.inside / ".env.local").read_text())
+        self.assertEqual((self.outside / ".env.local").read_text(), "KEEP=worktree\n")
+        self.assertEqual(
+            sorted(p.name for p in self.outside.iterdir() if p.name.startswith(".env")),
+            [".env.local"],
+            "a backup was written into the worktree outside temp_root",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

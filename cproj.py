@@ -6513,14 +6513,29 @@ echo "🔗 Installing MCP servers..."
         git = GitWorktree(main_repo_path)
         worktrees = git.list_worktrees()
 
-        # Filter to only cproj-managed worktrees (have .agent.json)
+        # Filter to cproj-managed worktrees (have .agent.json) inside temp_root.
+        # A worktree moved out of temp_root (e.g. into a cleanup tool's
+        # quarantine) is still a registered git worktree with its .agent.json,
+        # but writing env files or backups into it is wrong.
+        temp_root = self.config.get("temp_root")
+        root = Path(temp_root).expanduser().resolve() if temp_root else None
         managed_worktrees = []
+        outside = []
         for wt in worktrees:
             wt_path = Path(wt["path"])
             if wt_path == main_repo_path:
                 continue  # Skip main repo
-            if (wt_path / ".cproj" / ".agent.json").exists():
-                managed_worktrees.append(wt_path)
+            if not (wt_path / ".cproj" / ".agent.json").exists():
+                continue
+            if root is not None and not wt_path.resolve().is_relative_to(root):
+                outside.append(wt_path)
+                continue
+            managed_worktrees.append(wt_path)
+
+        if outside:
+            print(f"Skipping {len(outside)} worktree(s) outside {root}:")
+            for wt_path in outside:
+                print(f"  {wt_path}")
 
         if not managed_worktrees:
             print("No managed worktrees found")
