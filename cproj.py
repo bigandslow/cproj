@@ -208,7 +208,9 @@ class Config:
         A list, or a comma-separated string as `cproj config` stores it. An
         unusable value raises: ignoring it would leave the directory unprotected.
         """
-        value = self.get("worktree_exclude") or []
+        value = self.get("worktree_exclude")
+        if value is None:
+            return []
         entries = value.split(",") if isinstance(value, str) else value
         if not isinstance(entries, list) or not all(isinstance(e, str) for e in entries):
             raise CprojError("Config worktree_exclude must be a list of directories")
@@ -216,7 +218,10 @@ class Config:
         for entry in (e.strip() for e in entries):
             if not entry:
                 continue
-            path = Path(entry).expanduser()
+            try:
+                path = Path(entry).expanduser()
+            except RuntimeError as e:
+                raise CprojError(f"Config worktree_exclude has an unknown home: {entry}") from e
             if not path.is_absolute():
                 raise CprojError(f"Config worktree_exclude needs absolute paths, got: {entry}")
             roots.append(path.resolve())
@@ -3484,11 +3489,21 @@ class CprojCLI:
     def _drop_excluded(self, paths: Sequence[Path]) -> List[Path]:
         """Paths not under a worktree_exclude directory; prints the ones dropped"""
         roots = self.config.worktree_exclude()
+        existing = [root for root in roots if root.exists()]
+        for root in roots:
+            if root not in existing:
+                print(f"⚠️  worktree_exclude directory does not exist: {root}")
         kept: List[Path] = []
         excluded: List[Path] = []
         for path in paths:
             resolved = path.resolve()
-            inside = any(resolved.is_relative_to(root) for root in roots)
+            # samefile too: a case-insensitive filesystem has several spellings of a path
+            inside = any(resolved.is_relative_to(root) for root in roots) or any(
+                parent.samefile(root)
+                for parent in (resolved, *resolved.parents)
+                if parent.exists()
+                for root in existing
+            )
             (excluded if inside else kept).append(path)
         if excluded:
             print(f"Skipping {len(excluded)} worktree(s) under worktree_exclude:")

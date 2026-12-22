@@ -217,13 +217,19 @@ Status indicators:
 - `CLEANUP` - PR merged, safe to remove
 
 To keep `cleanup` and `sync-env --push --all-worktrees` away from worktrees in
-certain directories (e.g. another tool's quarantine), list the directories in
-`~/.config/cproj/config.json`. Skipped worktrees are printed. Every other
-worktree is included.
+certain directories (e.g. another tool's quarantine), set `worktree_exclude`.
+Skipped worktrees are printed. Every other worktree is included.
 
 ```bash
-cproj config worktree_exclude "~/quarantine,/mnt/archive"   # or a JSON list
+cproj config worktree_exclude "~/quarantine,/mnt/archive"
 ```
+
+In `~/.config/cproj/config.json` itself, a JSON list also works. To remove the
+setting, delete it there.
+
+An excluded directory inside the main repo or inside another worktree is not
+fully protected: `sync-env --push --keys` can update env files in the first, and
+removing the outer worktree removes the second.
 
 ## Syncing Environment Files
 

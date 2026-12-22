@@ -244,7 +244,22 @@ class TestWorktreeExclude(unittest.TestCase):
     def test_exclude_as_comma_separated_string_through_a_symlink(self):
         link = self.temp_dir / "link"
         link.symlink_to(self.quarantine)
-        self._exclude(f"{self.temp_dir / 'unused'}, {link}")
+        missing = self.temp_dir / "missing"
+        self._exclude(f"{missing}, ~/link")
+
+        with patch.dict(os.environ, {"HOME": str(self.temp_dir)}):
+            output = self._push_all()
+
+        self.assertIn(f"does not exist: {missing}", output)
+        self.assertNotIn(f"does not exist: {self.quarantine}", output)
+        self.assertTrue(self._got_key(self.live))
+        self.assertFalse(self._got_key(self.quarantined))
+
+    def test_exclude_in_another_letter_case_still_matches(self):
+        other_case = self.temp_dir / "QUARANTINE"
+        if not other_case.exists():
+            self.skipTest("case-sensitive filesystem")
+        self._exclude([str(other_case)])
 
         self._push_all()
 
@@ -252,7 +267,14 @@ class TestWorktreeExclude(unittest.TestCase):
         self.assertFalse(self._got_key(self.quarantined))
 
     def test_unusable_exclude_stops_the_push(self):
-        for value in ("quarantine", [str(self.quarantine), 3], {"path": str(self.quarantine)}):
+        for value in (
+            "quarantine",
+            "~nosuchuser/quarantine",
+            [str(self.quarantine), 3],
+            {"path": str(self.quarantine)},
+            {},
+            False,
+        ):
             with self.subTest(value=value):
                 self._exclude(value)
                 with self.assertRaises(CprojError):
