@@ -202,6 +202,26 @@ class Config:
         self._config[key] = value
         self.save()
 
+    def worktree_exclude(self) -> List[Path]:
+        """Directories whose worktrees bulk commands must not touch.
+
+        A list, or a comma-separated string as `cproj config` stores it. An
+        unusable value raises: ignoring it would leave the directory unprotected.
+        """
+        value = self.get("worktree_exclude") or []
+        entries = value.split(",") if isinstance(value, str) else value
+        if not isinstance(entries, list) or not all(isinstance(e, str) for e in entries):
+            raise CprojError("Config worktree_exclude must be a list of directories")
+        roots = []
+        for entry in (e.strip() for e in entries):
+            if not entry:
+                continue
+            path = Path(entry).expanduser()
+            if not path.is_absolute():
+                raise CprojError(f"Config worktree_exclude needs absolute paths, got: {entry}")
+            roots.append(path.resolve())
+        return roots
+
 
 class RegistryError(CprojError):
     """The port registry could not be read or written safely"""
@@ -3180,8 +3200,8 @@ class CprojCLI:
         sync_env_parser.add_argument(
             "--all-worktrees",
             action="store_true",
-            help="Push to all worktrees inside the configured temp_root; "
-            "others are listed and skipped (requires --push from main repo)",
+            help="Push to all worktrees except those under worktree_exclude "
+            "(requires --push from main repo)",
         )
 
         # config command
@@ -3400,6 +3420,7 @@ class CprojCLI:
     def _show_system_config(self):
         """Show current system configuration"""
         print(f"  Temp root: {self.config.get('temp_root', 'Not set')}")
+        print(f"  Worktree exclude: {self.config.get('worktree_exclude', 'Not set')}")
         print(f"  Terminal: {self.config.get('terminal', 'Not set')}")
         print(f"  Editor: {self.config.get('editor', 'Not set')}")
         print(f"  Python prefer uv: {self.config.get('python_prefer_uv', False)}")
@@ -3418,6 +3439,13 @@ class CprojCLI:
         default_temp = str(Path.home() / ".cache" / "cproj-workspaces")
         temp_root = input(f"Temp directory for worktrees [{default_temp}]: ").strip()
         config["temp_root"] = temp_root or default_temp
+
+        # Directories that sync-env --all-worktrees and cleanup leave alone
+        exclude = input(
+            "Directories whose worktrees bulk commands skip (comma-separated, optional): "
+        ).strip()
+        if exclude:
+            config["worktree_exclude"] = exclude
 
         # Terminal preference
         default_terminal = "Terminal" if sys.platform == "darwin" else "none"
@@ -3452,6 +3480,21 @@ class CprojCLI:
             config["github_reviewers"] = ",".join([r.strip() for r in github_reviewers.split(",")])
 
         return config
+
+    def _drop_excluded(self, paths: Sequence[Path]) -> List[Path]:
+        """Paths not under a worktree_exclude directory; prints the ones dropped"""
+        roots = self.config.worktree_exclude()
+        kept: List[Path] = []
+        excluded: List[Path] = []
+        for path in paths:
+            resolved = path.resolve()
+            inside = any(resolved.is_relative_to(root) for root in roots)
+            (excluded if inside else kept).append(path)
+        if excluded:
+            print(f"Skipping {len(excluded)} worktree(s) under worktree_exclude:")
+            for path in excluded:
+                print(f"  {path}")
+        return kept
 
     def _is_interactive(self) -> bool:
         """Check if we're running in an interactive terminal.
@@ -5654,6 +5697,8 @@ echo "🔗 Installing MCP servers..."
 
         git = GitWorktree(repo_path)
         worktrees = git.list_worktrees()
+        kept = self._drop_excluded([Path(wt["path"]) for wt in worktrees])
+        worktrees = [wt for wt in worktrees if Path(wt["path"]) in kept]
 
         # Interactive prompt for cleanup criteria if not specified and
         # in interactive mode
@@ -6514,29 +6559,15 @@ echo "🔗 Installing MCP servers..."
         git = GitWorktree(main_repo_path)
         worktrees = git.list_worktrees()
 
-        # Filter to cproj-managed worktrees (have .agent.json) inside temp_root.
-        # A worktree moved out of temp_root (e.g. into a cleanup tool's
-        # quarantine) is still a registered git worktree with its .agent.json,
-        # but writing env files or backups into it is wrong.
-        temp_root = self.config.get("temp_root")
-        root = Path(temp_root).expanduser().resolve() if temp_root else None
+        # Filter to only cproj-managed worktrees (have .agent.json)
         managed_worktrees = []
-        outside = []
         for wt in worktrees:
             wt_path = Path(wt["path"])
             if wt_path == main_repo_path:
                 continue  # Skip main repo
-            if not (wt_path / ".cproj" / ".agent.json").exists():
-                continue
-            if root is not None and not wt_path.resolve().is_relative_to(root):
-                outside.append(wt_path)
-                continue
-            managed_worktrees.append(wt_path)
-
-        if outside:
-            print(f"Skipping {len(outside)} worktree(s) outside {root}:")
-            for wt_path in outside:
-                print(f"  {wt_path}")
+            if (wt_path / ".cproj" / ".agent.json").exists():
+                managed_worktrees.append(wt_path)
+        managed_worktrees = self._drop_excluded(managed_worktrees)
 
         if not managed_worktrees:
             print("No managed worktrees found")

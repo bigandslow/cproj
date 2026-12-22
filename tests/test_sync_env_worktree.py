@@ -12,6 +12,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
@@ -145,14 +146,14 @@ class TestSyncEnvWorktreeDetection(unittest.TestCase):
         self.assertFalse((self.worktree_dir / "post-sync-ran").exists())
 
 
-class TestPushToAllWorktreesStaysInTempRoot(unittest.TestCase):
-    """`sync-env --push --all-worktrees` must not write into a worktree that was
-    moved out of temp_root (e.g. a cleanup tool's quarantine): it is still a
-    registered git worktree with its .agent.json, and the env files and backups
-    written there blocked that tool from deleting it."""
+class TestWorktreeExclude(unittest.TestCase):
+    """Bulk commands must leave worktrees under worktree_exclude alone. A cleanup
+    tool's quarantine keeps them registered with their .agent.json, and env files
+    and backups written there blocked that tool from deleting them."""
 
     def setUp(self):
         self.temp_dir = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, self.temp_dir, ignore_errors=True)
         self.repo_dir = self.temp_dir / "proj"
         self.repo_dir.mkdir()
         _git(self.repo_dir, "init")
@@ -165,26 +166,37 @@ class TestPushToAllWorktreesStaysInTempRoot(unittest.TestCase):
         _git(self.repo_dir, "branch", "-M", "main")
         (self.repo_dir / ".env.local").write_text("NEW_KEY=from-main\n")
 
-        self.temp_root = self.temp_dir / "workspaces"
-        self.inside = self.temp_root / "proj_feat" / "inside"
-        self.outside = self.temp_dir / "quarantine" / "outside"
-        for path, branch in ((self.inside, "feat/inside"), (self.outside, "feat/outside")):
+        self.quarantine = self.temp_dir / "quarantine"
+        self.live = self.temp_dir / "elsewhere" / "live"
+        self.quarantined = self.quarantine / "old"
+        for path, branch in ((self.live, "feat/live"), (self.quarantined, "feat/old")):
             path.parent.mkdir(parents=True)
             _git(self.repo_dir, "worktree", "add", "-b", branch, str(path))
             (path / ".cproj").mkdir()
             (path / ".cproj" / ".agent.json").write_text(
-                json.dumps({"project": {"repo_path": str(self.repo_dir)}})
+                json.dumps(
+                    {
+                        "project": {"repo_path": str(self.repo_dir)},
+                        "workspace": {"created_at": "2020-01-01T00:00:00Z"},
+                    }
+                )
             )
             (path / ".env.local").write_text("KEEP=worktree\n")
 
-        self.cli = CprojCLI()
-        self.cli.config._config = {"temp_root": str(self.temp_root)}
-        self.original_cwd = Path.cwd()
+        home = self.temp_dir / "home"
+        home.mkdir()
+        home_patch = patch.object(Path, "home", return_value=home)
+        home_patch.start()
+        self.addCleanup(home_patch.stop)
+        self.addCleanup(os.chdir, Path.cwd())
         os.chdir(self.repo_dir)
+        self.cli = CprojCLI()
 
-    def tearDown(self):
-        os.chdir(self.original_cwd)
-        shutil.rmtree(self.temp_dir)
+    def _exclude(self, value):
+        self.cli.config._config = {
+            "temp_root": str(self.temp_dir / "workspaces"),
+            "worktree_exclude": value,
+        }
 
     def _push_all(self):
         """Run the push and return what it printed"""
@@ -204,26 +216,68 @@ class TestPushToAllWorktreesStaysInTempRoot(unittest.TestCase):
             self.cli.cmd_sync_env(args)
         return out.getvalue()
 
-    def test_only_worktrees_inside_temp_root_are_updated(self):
+    def _got_key(self, path):
+        return "NEW_KEY=from-main" in (path / ".env.local").read_text()
+
+    def test_push_skips_and_reports_only_excluded_worktrees(self):
+        self._exclude([str(self.quarantine)])
+
         output = self._push_all()
 
-        self.assertIn(str(self.outside), output, "the skipped worktree was not reported")
-        self.assertIn("NEW_KEY=from-main", (self.inside / ".env.local").read_text())
-        self.assertEqual((self.outside / ".env.local").read_text(), "KEEP=worktree\n")
+        self.assertIn(str(self.quarantined), output, "the skipped worktree was not reported")
+        self.assertTrue(self._got_key(self.live), "a worktree outside temp_root must get keys")
+        self.assertEqual((self.quarantined / ".env.local").read_text(), "KEEP=worktree\n")
         self.assertEqual(
-            sorted(p.name for p in self.outside.iterdir() if p.name.startswith(".env")),
+            sorted(p.name for p in self.quarantined.iterdir() if p.name.startswith(".env")),
             [".env.local"],
-            "a backup was written into the worktree outside temp_root",
+            "a backup was written into the excluded worktree",
         )
 
-    def test_temp_root_through_a_symlink_still_matches(self):
-        link = self.temp_dir / "link"
-        link.symlink_to(self.temp_root)
-        self.cli.config._config = {"temp_root": str(link)}
+    def test_push_reaches_every_worktree_when_nothing_is_excluded(self):
+        self.cli.config._config = {}
 
         self._push_all()
 
-        self.assertIn("NEW_KEY=from-main", (self.inside / ".env.local").read_text())
+        self.assertTrue(self._got_key(self.live))
+        self.assertTrue(self._got_key(self.quarantined))
+
+    def test_exclude_as_comma_separated_string_through_a_symlink(self):
+        link = self.temp_dir / "link"
+        link.symlink_to(self.quarantine)
+        self._exclude(f"{self.temp_dir / 'unused'}, {link}")
+
+        self._push_all()
+
+        self.assertTrue(self._got_key(self.live))
+        self.assertFalse(self._got_key(self.quarantined))
+
+    def test_unusable_exclude_stops_the_push(self):
+        for value in ("quarantine", [str(self.quarantine), 3], {"path": str(self.quarantine)}):
+            with self.subTest(value=value):
+                self._exclude(value)
+                with self.assertRaises(CprojError):
+                    self._push_all()
+                self.assertFalse(self._got_key(self.quarantined))
+
+    def test_cleanup_removes_old_worktrees_but_not_excluded_ones(self):
+        self._exclude([str(self.quarantine)])
+        args = SimpleNamespace(
+            repo=None,
+            older_than=30,
+            newer_than=None,
+            merged_only=False,
+            force=True,
+            dry_run=False,
+            yes=False,
+        )
+
+        with patch("builtins.input", return_value="y"):
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.cli.cmd_cleanup(args)
+
+        self.assertFalse(self.live.exists())
+        self.assertTrue(self.quarantined.exists())
+        self.assertIn("feat/old", _git(self.repo_dir, "branch", "--list", "feat/old"))
 
 
 if __name__ == "__main__":
