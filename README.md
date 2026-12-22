@@ -216,6 +216,21 @@ Status indicators:
 - `REVIEW` - PR under review
 - `CLEANUP` - PR merged, safe to remove
 
+To keep `cleanup` and `sync-env --push --all-worktrees` away from worktrees in
+certain directories (e.g. another tool's quarantine), set `worktree_exclude`.
+Skipped worktrees are printed. Every other worktree is included.
+
+```bash
+cproj config worktree_exclude "~/quarantine,/mnt/archive"
+```
+
+In `~/.config/cproj/config.json` itself, a JSON list also works. To remove the
+setting, delete it there.
+
+An excluded directory inside the main repo or inside another worktree is not
+fully protected: `sync-env --push --keys` can update env files in the first, and
+removing the outer worktree removes the second.
+
 ## Syncing Environment Files
 
 Sync .env files between worktrees and main repo:
@@ -240,7 +255,7 @@ cproj sync-env --push --keys API_KEY --all-worktrees --dry-run
 Options:
 - `--push` - Push from main to worktree (default: pull from worktree to main)
 - `--keys KEY1,KEY2` - Sync only specific variables
-- `--all-worktrees` - Push to all managed worktrees (requires --push)
+- `--all-worktrees` - Push to all managed worktrees except those under `worktree_exclude` (requires --push)
 - `--file .env.local` - Sync only a specific file
 - `--backup` - Create backup before overwriting
 - `--dry-run` - Preview changes without applying
