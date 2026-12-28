@@ -220,8 +220,10 @@ Status indicators:
 is locked (`git worktree lock`) or that a running process uses as its working
 directory or has a file open in (checked with `lsof`). `--force` does not change
 this. Skipped worktrees are printed with the reason. If `lsof` fails, nothing is
-removed. `merge` ignores cproj itself and the shell that started it, since it
-runs from inside the worktree it removes.
+removed. `merge` ignores cproj itself and the processes that started it, since
+it runs from inside the worktree it removes, so only a lock keeps an agent
+session from merging away its own launch worktree. The process check sees only
+your own processes on this machine.
 
 To keep `cleanup` and `sync-env --push --all-worktrees` away from worktrees in
 certain directories (e.g. another tool's quarantine), set `worktree_exclude`.

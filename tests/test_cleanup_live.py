@@ -128,16 +128,18 @@ class TestCleanupSkipsLiveWorktrees(_Base):
 
         self.assertTrue(locked.exists())
         self.assertFalse(idle.exists())
-        self.assertIn("locked", out)
-        self.assertIn("claude-session-lock: t", out)
+        # Skipped by cproj's own check, not refused by git
+        self.assertIn("Skipping 1 worktree(s)", out)
+        self.assertIn("locked (claude-session-lock: t)", out)
+        self.assertNotIn("Failed to remove", out)
 
     def test_locked_worktree_whose_folder_is_gone_is_kept(self):
         locked = self._worktree("locked")
         _git(self.repo_dir, "worktree", "lock", str(locked))
         shutil.rmtree(locked)
 
-        self._cleanup()
-
+        with self.assertRaisesRegex(cproj.WorktreeInUseError, "locked"):
+            GitWorktree(self.repo_dir).remove_worktree(locked, force=True)
         self.assertIn(str(locked.resolve()), _git(self.repo_dir, "worktree", "list"))
 
     def test_interactive_selection_skips_live_worktree(self):
@@ -152,6 +154,23 @@ class TestCleanupSkipsLiveWorktrees(_Base):
         self.assertTrue(busy.exists())
         self.assertIn("in use", out)
 
+    def test_worktree_busy_by_removal_time_is_skipped_and_rest_removed(self):
+        busy = self._worktree("busy")
+        idle = self._worktree("idle")
+        # Busy only after the up-front filter: the check at removal must catch it
+        with patch.object(self.cli, "_drop_in_use", side_effect=lambda git, wts, *a: wts):
+            self._hold(busy)
+            # Method 1, "y" to both worktrees, "y" to confirm
+            with (
+                patch("builtins.input", side_effect=["1", "y", "y", "y"]),
+                patch.object(self.cli, "_is_interactive", return_value=True),
+            ):
+                out = self._cleanup(older_than=None, yes=False)
+
+        self.assertTrue(busy.exists())
+        self.assertFalse(idle.exists())
+        self.assertIn("Skipped busy", out)
+
     def test_lsof_failure_removes_nothing(self):
         idle = self._worktree("idle")
         for failure in (OSError("no lsof"), subprocess.TimeoutExpired("lsof", 120)):
@@ -163,12 +182,15 @@ class TestCleanupSkipsLiveWorktrees(_Base):
 
     def test_lsof_output_without_own_process_removes_nothing(self):
         idle = self._worktree("idle")
-        with (
-            patch.object(cproj, "_run_lsof", return_value=""),
-            self.assertRaisesRegex(CprojError, "lsof"),
-        ):
-            self._cleanup()
-        self.assertTrue(idle.exists())
+        # Empty, and partial: other processes listed but not this one
+        for output in ("", "p4242\ncvim\nn/tmp/x\n"):
+            with self.subTest(output=output):
+                with (
+                    patch.object(cproj, "_run_lsof", return_value=output),
+                    self.assertRaisesRegex(CprojError, "lsof"),
+                ):
+                    self._cleanup()
+                self.assertTrue(idle.exists())
 
     def test_dry_run_lists_skipped(self):
         busy = self._worktree("busy")
@@ -176,9 +198,50 @@ class TestCleanupSkipsLiveWorktrees(_Base):
 
         out = self._cleanup(dry_run=True)
 
-        self.assertTrue(busy.exists())
-        self.assertIn("in use", out)
-        self.assertNotIn(f"Would remove: {busy}", out)
+        self.assertIn("in use by sleep", out)
+        self.assertNotIn("Would remove", out)  # busy is the only candidate
+
+
+class TestOpenPathMatching(unittest.TestCase):
+    def test_own_chain_spares_ancestors_only(self):
+        wt = Path("/w/agent-1")
+        out = (
+            "p100\nR50\nccproj\nn/w/agent-1\n"
+            "p50\nR1\ncbash\nn/w/agent-1\n"
+            "p1\nR0\nclaunchd\nn/\n"
+            "p77\nR50\ncvim\nn/w/agent-1/f\n"  # a sibling, not an ancestor
+        )
+        with patch.object(cproj.os, "getpid", return_value=100):
+            opened = cproj.open_paths(lsof=lambda: out)
+            chain = cproj.own_process_chain(opened)
+
+        self.assertEqual(chain, {100, 50})
+        self.assertEqual(cproj.users_of(wt, opened, chain), ["vim (pid 77)"])
+
+    def test_escaped_non_ascii_path_still_matches(self):
+        # lsof with no UTF-8 locale prints caf\xc3\xa9 for café
+        out = f"p{os.getpid()}\ncpy\np9\ncsleep\nn/w/caf\\xc3\\xa9 wt/sub\n"
+        opened = cproj.open_paths(lsof=lambda: out)
+        self.assertEqual(cproj.users_of(Path("/w/café wt"), opened), ["sleep (pid 9)"])
+
+    def test_case_differences_match_on_case_insensitive_fs(self):
+        out = f"p{os.getpid()}\ncpy\np9\ncsleep\nn/Users/me/GitHub/wt\n"
+        opened = cproj.open_paths(lsof=lambda: out)
+        with patch.object(cproj, "_CASE_INSENSITIVE_FS", True):
+            self.assertEqual(cproj.users_of(Path("/users/me/github/wt"), opened), ["sleep (pid 9)"])
+        with patch.object(cproj, "_CASE_INSENSITIVE_FS", False):
+            self.assertEqual(cproj.users_of(Path("/users/me/github/wt"), opened), [])
+
+
+class TestRecreate(_Base):
+    def test_recreate_refuses_worktree_in_use(self):
+        busy = self._worktree("busy")
+        self._hold(busy)
+        with self.assertRaisesRegex(cproj.WorktreeInUseError, "in use by sleep"):
+            self.cli._remove_worktree_for_recreate(
+                GitWorktree(self.repo_dir), busy, cproj.ProjectConfig(self.repo_dir)
+            )
+        self.assertTrue((busy / "README.md").exists())
 
 
 class TestRemoveWorktreeRefusesLock(_Base):

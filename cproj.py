@@ -106,16 +106,28 @@ def _run_lsof() -> str:
 
     lsof exits 1 on healthy output when it cannot read some process, so the
     exit code says nothing; open_paths checks the output instead. Runs from
-    / so lsof's own cwd never makes the caller's worktree look in use.
+    / so lsof's own cwd never makes the caller's worktree look in use. A UTF-8
+    locale keeps lsof from escaping non-ASCII path bytes as \\xNN.
     """
+    locale = "en_US.UTF-8" if sys.platform == "darwin" else "C.UTF-8"
     return subprocess.run(
         ["lsof", "-n", "-P", "-w", "-F", "pcRn"],
         cwd="/",
+        env={**os.environ, "LC_ALL": locale},
         check=False,
         capture_output=True,
         text=True,
         timeout=120,
     ).stdout
+
+
+_LSOF_ESCAPE = re.compile(r"\\x([0-9a-fA-F]{2})")
+
+
+def _lsof_unescape(name: str) -> str:
+    """Undo lsof's \\xNN escaping of bytes it could not print"""
+    raw = _LSOF_ESCAPE.sub(lambda m: chr(int(m.group(1), 16)), name)
+    return raw.encode("latin-1", "surrogateescape").decode("utf-8", "surrogateescape")
 
 
 def open_paths(lsof=None, own_pid: Optional[int] = None) -> List[OpenPath]:
@@ -144,6 +156,9 @@ def open_paths(lsof=None, own_pid: Optional[int] = None) -> List[OpenPath]:
             cur_cmd = value
         elif tag == "n" and value.startswith("/"):
             paths.append((Path(value), cur_pid, cur_ppid, cur_cmd))
+            if _LSOF_ESCAPE.search(value):
+                # Escaped bytes (no usable locale): match the decoded path too
+                paths.append((Path(_lsof_unescape(value)), cur_pid, cur_ppid, cur_cmd))
     if not seen_self:
         raise CprojError(
             "lsof output does not include this process, so it cannot be trusted "
@@ -170,6 +185,17 @@ def _resolved(path: Path) -> Path:
         return path
 
 
+# macOS volumes are case-insensitive by default; git and resolve() keep the
+# spelling they were given, lsof reports the on-disk one. Over-matching only
+# skips a worktree, so fold case there.
+_CASE_INSENSITIVE_FS = sys.platform == "darwin"
+
+
+def _path_key(path: Path) -> str:
+    text = os.path.normpath(str(path))
+    return text.casefold() if _CASE_INSENSITIVE_FS else text
+
+
 def users_of(path: Path, opened: List[OpenPath], spare: Sequence[int] = ()) -> List[str]:
     """Processes using ``path`` or anything under it, as "command (pid N)".
 
@@ -177,12 +203,13 @@ def users_of(path: Path, opened: List[OpenPath], spare: Sequence[int] = ()) -> L
     compares the path both as given and resolved, since lsof reports real
     paths (~/.cache or /var may be symlinks).
     """
-    roots = {path, _resolved(path)}
+    roots = [_path_key(path), _path_key(_resolved(path))]
     users: Dict[int, str] = {}
     for p, pid, _, cmd in opened:
         if pid in spare or pid in users:
             continue
-        if p in roots or not roots.isdisjoint(p.parents):
+        key = _path_key(p)
+        if any(key == root or key.startswith(root.rstrip("/") + "/") for root in roots):
             users[pid] = f"{cmd} (pid {pid})"
     return [users[pid] for pid in sorted(users)]
 
@@ -4941,7 +4968,7 @@ echo "🔗 Installing MCP servers..."
                 f"Worktree {existing} has uncommitted changes; refusing to recreate it."
             )
         print(f"🗑️  Removing existing worktree {existing}")
-        git.remove_worktree(existing, force=True, spare_own_chain=True)
+        git.remove_worktree(existing, force=True)
         self._free_port_slot(project_config.repo_path, existing)
 
     def _free_port_slot(self, repo_path: Path, worktree_path: Path) -> bool:
@@ -6057,6 +6084,8 @@ echo "🔗 Installing MCP servers..."
                                         )
                                     else:
                                         print(f"✅ Removed {wt_path.name}")
+                                except WorktreeInUseError as e:
+                                    print(f"⏭️  Skipped {wt_path.name}: {e}")
                                 except subprocess.CalledProcessError as e:
                                     # git's own message, captured by remove_worktree
                                     error_msg = (e.stderr or "").strip() or str(e)
