@@ -25,7 +25,7 @@ import webbrowser
 import yaml
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, Iterator, List, Optional, Any, Sequence, Tuple
+from typing import AbstractSet, Dict, Iterator, List, Optional, Any, Sequence, Tuple
 
 # Setup logging
 logger = logging.getLogger("cproj")
@@ -167,10 +167,10 @@ def open_paths(lsof=None, own_pid: Optional[int] = None) -> List[OpenPath]:
     return paths
 
 
-def own_process_chain(opened: List[OpenPath]) -> set:
+def own_process_chain(opened: List[OpenPath]) -> AbstractSet[int]:
     """This process and its ancestors (the shell that ran cproj, and so on)"""
     parent = {pid: ppid for _, pid, ppid, _ in opened}
-    chain = set()
+    chain: set = set()
     pid = os.getpid()
     while pid > 1 and pid not in chain:
         chain.add(pid)
@@ -196,7 +196,9 @@ def _path_key(path: Path) -> str:
     return text.casefold() if _CASE_INSENSITIVE_FS else text
 
 
-def users_of(path: Path, opened: List[OpenPath], spare: Sequence[int] = ()) -> List[str]:
+def users_of(
+    path: Path, opened: List[OpenPath], spare: AbstractSet[int] = frozenset()
+) -> List[str]:
     """Processes using ``path`` or anything under it, as "command (pid N)".
 
     Matches whole path components ("agent-1" is not under "agent-10"), and
@@ -805,7 +807,8 @@ class GitWorktree:
             ).stdout.strip()
         )
         if not common.is_absolute():
-            common = self.repo_path / common
+            # relative to the directory git ran in (see _run_git)
+            common = (self.repo_path or Path.cwd()) / common
         target = _resolved(worktree_path)
         for admin in (common / "worktrees").glob("*"):
             try:
@@ -819,7 +822,7 @@ class GitWorktree:
         return None
 
     def removal_blocker(
-        self, worktree_path: Path, opened: List[OpenPath], spare: Sequence[int] = ()
+        self, worktree_path: Path, opened: List[OpenPath], spare: AbstractSet[int] = frozenset()
     ) -> Optional[str]:
         """Why the worktree must not be removed, or None if nothing blocks it"""
         reason = self.lock_reason(worktree_path)
