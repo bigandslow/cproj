@@ -243,6 +243,18 @@ class TestRecreate(_Base):
             )
         self.assertTrue((busy / "README.md").exists())
 
+    def test_recreate_does_not_spare_the_shell_that_ran_it(self):
+        busy = self._worktree("busy")
+        real = str(busy.resolve())
+        # cproj (cwd elsewhere) was started by a shell sitting in the worktree
+        out = f"p{os.getpid()}\nR4242\ncpython\nn/\np4242\nR1\nczsh\nn{real}\n"
+        with patch.object(cproj, "_run_lsof", return_value=out):
+            with self.assertRaisesRegex(cproj.WorktreeInUseError, "zsh"):
+                self.cli._remove_worktree_for_recreate(
+                    GitWorktree(self.repo_dir), busy, cproj.ProjectConfig(self.repo_dir)
+                )
+        self.assertTrue(busy.exists())
+
 
 class TestRemoveWorktreeRefusesLock(_Base):
     def test_remove_worktree_refuses_locked(self):
