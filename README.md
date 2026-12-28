@@ -216,6 +216,13 @@ Status indicators:
 - `REVIEW` - PR under review
 - `CLEANUP` - PR merged, safe to remove
 
+`cleanup`, `merge` and `worktree create --recreate` never remove a worktree that
+is locked (`git worktree lock`) or that a running process uses as its working
+directory or has a file open in (checked with `lsof`). `--force` does not change
+this. Skipped worktrees are printed with the reason. If `lsof` fails, nothing is
+removed. `merge` ignores cproj itself and the shell that started it, since it
+runs from inside the worktree it removes.
+
 To keep `cleanup` and `sync-env --push --all-worktrees` away from worktrees in
 certain directories (e.g. another tool's quarantine), set `worktree_exclude`.
 Skipped worktrees are printed. Every other worktree is included.
