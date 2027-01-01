@@ -23,7 +23,7 @@ import tempfile
 import urllib.parse
 import webbrowser
 import yaml
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import AbstractSet, Dict, Iterator, List, Optional, Any, Sequence, Tuple
 
@@ -5934,14 +5934,11 @@ echo "🔗 Installing MCP servers..."
 
         # Interactive prompt for cleanup criteria if not specified and
         # in interactive mode
+        # `is None`: --older-than 0 is a criterion (every worktree), not a missing one
         if (
-            not any(
-                [
-                    args.older_than,
-                    getattr(args, "newer_than", None),
-                    args.merged_only,
-                ]
-            )
+            args.older_than is None
+            and getattr(args, "newer_than", None) is None
+            and not args.merged_only
             and self._is_interactive()
         ):
             print("🧹 Cleanup Worktrees")
@@ -6229,20 +6226,20 @@ echo "🔗 Installing MCP servers..."
             agent_json_path = path / ".cproj" / ".agent.json"
 
             # Check age
-            if args.older_than and agent_json_path.exists():
+            if args.older_than is not None and agent_json_path.exists():
                 try:
                     agent_json = AgentJson(path)
                     created_at = datetime.fromisoformat(
                         agent_json.data["workspace"]["created_at"].replace("Z", "+00:00")
                     )
-                    age_days = (datetime.now(timezone.utc) - created_at).days
-                    if age_days > args.older_than:
+                    age = datetime.now(timezone.utc) - created_at
+                    if age > timedelta(days=args.older_than):
                         should_remove = True
                 except Exception:
                     pass
 
             # Check for newer than (opposite logic)
-            if hasattr(args, "newer_than") and args.newer_than:
+            if getattr(args, "newer_than", None) is not None:
                 logger.debug(f"Checking newer_than condition for {path.name}")
                 if agent_json_path.exists():
                     try:
