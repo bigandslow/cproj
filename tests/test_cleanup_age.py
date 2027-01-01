@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""cleanup --older-than N selects worktrees by real age; 0 means every worktree."""
+"""cleanup selects worktrees by real age.
+
+--older-than 0 means every cproj-created worktree that is not protected or in use.
+"""
 
 import json
 import sys
@@ -30,11 +33,6 @@ class TestOlderThan(_Base):
     def _present(self, path):
         return str(path.resolve()) in _git(self.repo_dir, "worktree", "list")
 
-    def test_zero_removes_a_worktree_created_an_hour_ago(self):
-        path = self._aged_worktree("fresh", timedelta(hours=1))
-        self._cleanup(older_than=0)
-        self.assertFalse(self._present(path))
-
     def test_one_keeps_a_worktree_created_an_hour_ago(self):
         path = self._aged_worktree("fresh", timedelta(hours=1))
         self._cleanup(older_than=1)
@@ -59,6 +57,34 @@ class TestOlderThan(_Base):
         ):
             self._cleanup(older_than=0, yes=False)
         self.assertFalse(self._present(path))
+
+    def test_zero_leaves_worktrees_cproj_did_not_create(self):
+        bare = self.temp_dir / "bare"
+        _git(self.repo_dir, "worktree", "add", "-b", "feat/bare", str(bare))
+        fresh = self._aged_worktree("fresh", timedelta(hours=1))
+        self._cleanup(older_than=0)
+        self.assertTrue(self._present(bare))
+        self.assertFalse(self._present(fresh))
+
+    def test_newer_than_one_uses_real_age(self):
+        fresh = self._aged_worktree("fresh", timedelta(hours=1))
+        older = self._aged_worktree("older", timedelta(days=1, hours=1))
+        menu = iter(["2"])
+
+        def answer(prompt=""):
+            if "cleanup method" in prompt:
+                return next(menu)  # a second menu prompt raises StopIteration
+            if "newer than" in prompt:
+                return "1"
+            return "y"
+
+        with (
+            patch.object(self.cli, "_is_interactive", return_value=True),
+            patch("builtins.input", side_effect=answer),
+        ):
+            self._cleanup(older_than=None, yes=False)
+        self.assertFalse(self._present(fresh))
+        self.assertTrue(self._present(older))
 
 
 if __name__ == "__main__":

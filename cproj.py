@@ -2868,6 +2868,20 @@ class CloudEnv:
         )
 
 
+def _worktree_age(path: Path) -> Optional[timedelta]:
+    """Time since cproj created the worktree; None if it has no readable .agent.json"""
+    if not (path / ".cproj" / ".agent.json").exists():
+        return None
+    try:
+        created_at = datetime.fromisoformat(
+            AgentJson(path).data["workspace"]["created_at"].replace("Z", "+00:00")
+        )
+        return datetime.now(timezone.utc) - created_at
+    except Exception as e:
+        logger.debug(f"No age for {path.name}: {e}")
+        return None
+
+
 class CprojCLI:
     """Main CLI application"""
 
@@ -5934,7 +5948,7 @@ echo "🔗 Installing MCP servers..."
 
         # Interactive prompt for cleanup criteria if not specified and
         # in interactive mode
-        # `is None`: --older-than 0 is a criterion (every worktree), not a missing one
+        # `is None`: --older-than 0 is a criterion (every cproj-created worktree), not a missing one
         if (
             args.older_than is None
             and getattr(args, "newer_than", None) is None
@@ -5960,18 +5974,8 @@ echo "🔗 Installing MCP servers..."
                 branch = wt.get("branch", "N/A")
 
                 # Try to get age
-                age_info = ""
-                agent_json_path = path / ".cproj" / ".agent.json"
-                if agent_json_path.exists():
-                    try:
-                        agent_json = AgentJson(path)
-                        created_at = datetime.fromisoformat(
-                            agent_json.data["workspace"]["created_at"].replace("Z", "+00:00")
-                        )
-                        age_days = (datetime.now(timezone.utc) - created_at).days
-                        age_info = f" ({age_days} days old)"
-                    except Exception:
-                        pass
+                age = _worktree_age(path)
+                age_info = f" ({age.days} days old)" if age is not None else ""
 
                 print(f"  - {path.name} [{branch}]{age_info}")
 
@@ -6002,20 +6006,8 @@ echo "🔗 Installing MCP servers..."
                         branch = wt.get("branch", "N/A")
 
                         # Get age info
-                        age_info = ""
-                        agent_json_path = path / ".cproj" / ".agent.json"
-                        if agent_json_path.exists():
-                            try:
-                                agent_json = AgentJson(path)
-                                created_at = datetime.fromisoformat(
-                                    agent_json.data["workspace"]["created_at"].replace(
-                                        "Z", "+00:00"
-                                    )
-                                )
-                                age_days = (datetime.now(timezone.utc) - created_at).days
-                                age_info = f" ({age_days} days old)"
-                            except Exception:
-                                pass
+                        age = _worktree_age(path)
+                        age_info = f" ({age.days} days old)" if age is not None else ""
 
                         # Check if this is the current worktree
                         is_current = (
@@ -6225,41 +6217,17 @@ echo "🔗 Installing MCP servers..."
             # Define agent_json_path for all checks
             agent_json_path = path / ".cproj" / ".agent.json"
 
-            # Check age
-            if args.older_than is not None and agent_json_path.exists():
-                try:
-                    agent_json = AgentJson(path)
-                    created_at = datetime.fromisoformat(
-                        agent_json.data["workspace"]["created_at"].replace("Z", "+00:00")
-                    )
-                    age = datetime.now(timezone.utc) - created_at
-                    if age > timedelta(days=args.older_than):
-                        should_remove = True
-                except Exception:
-                    pass
-
-            # Check for newer than (opposite logic)
-            if getattr(args, "newer_than", None) is not None:
-                logger.debug(f"Checking newer_than condition for {path.name}")
-                if agent_json_path.exists():
-                    try:
-                        agent_json = AgentJson(path)
-                        created_at = datetime.fromisoformat(
-                            agent_json.data["workspace"]["created_at"].replace("Z", "+00:00")
-                        )
-                        age_days = (datetime.now(timezone.utc) - created_at).days
-                        logger.debug(
-                            f"{path.name} is {age_days} days old, " f"newer_than={args.newer_than}"
-                        )
-                        if age_days <= args.newer_than:
-                            should_remove = True
-                            logger.debug(
-                                f"Marking {path.name} for removal "
-                                f"(newer than {args.newer_than} days)"
-                            )
-                    except Exception as e:
-                        logger.debug(f"Error processing {path.name}: {e}")
-                        pass
+            # Age is real elapsed time; a worktree without a readable .agent.json has none
+            age = _worktree_age(path)
+            if (
+                age is not None
+                and args.older_than is not None
+                and age > timedelta(days=args.older_than)
+            ):
+                should_remove = True
+            newer_than = getattr(args, "newer_than", None)
+            if age is not None and newer_than is not None and age <= timedelta(days=newer_than):
+                should_remove = True
 
             # Check if merged (simplified check)
             if (
