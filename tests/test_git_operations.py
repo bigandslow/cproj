@@ -118,8 +118,9 @@ detached"""
             check=True
         )
 
+    @patch('cproj.open_paths', return_value=[])  # mocked run gives lsof no output
     @patch('subprocess.run')
-    def test_git_worktree_removal_mock(self, mock_run, temp_repo):
+    def test_git_worktree_removal_mock(self, mock_run, _open_paths, temp_repo):
         """Test worktree removal with mocked subprocess"""
         mock_run.return_value = MagicMock(returncode=0, stdout='', stderr='')
 

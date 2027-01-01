@@ -25,7 +25,7 @@ import webbrowser
 import yaml
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, Iterator, List, Optional, Any, Sequence, Tuple
+from typing import AbstractSet, Dict, Iterator, List, Optional, Any, Sequence, Tuple
 
 # Setup logging
 logger = logging.getLogger("cproj")
@@ -91,6 +91,129 @@ class CprojError(Exception):
     """Base exception for cproj errors"""
 
     pass
+
+
+class WorktreeInUseError(CprojError):
+    """A worktree is locked or a running process uses it; it was not removed"""
+
+
+# (path, pid, ppid, command) for one open file of one process
+OpenPath = Tuple[Path, int, int, str]
+
+
+def _run_lsof() -> str:
+    """Every process's open files (cwd included) as lsof -F fields.
+
+    lsof exits 1 on healthy output when it cannot read some process, so the
+    exit code says nothing; open_paths checks the output instead. Runs from
+    / so lsof's own cwd never makes the caller's worktree look in use. A UTF-8
+    locale keeps lsof from escaping non-ASCII path bytes as \\xNN.
+    """
+    locale = "en_US.UTF-8" if sys.platform == "darwin" else "C.UTF-8"
+    return subprocess.run(
+        ["lsof", "-n", "-P", "-w", "-F", "pcRn"],
+        cwd="/",
+        env={**os.environ, "LC_ALL": locale},
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    ).stdout
+
+
+_LSOF_ESCAPE = re.compile(r"\\x([0-9a-fA-F]{2})")
+
+
+def _lsof_unescape(name: str) -> str:
+    """Undo lsof's \\xNN escaping of bytes it could not print"""
+    raw = _LSOF_ESCAPE.sub(lambda m: chr(int(m.group(1), 16)), name)
+    return raw.encode("latin-1", "surrogateescape").decode("utf-8", "surrogateescape")
+
+
+def open_paths(lsof=None, own_pid: Optional[int] = None) -> List[OpenPath]:
+    """Every path a running process has open, as its cwd or as a file.
+
+    Fails closed: if lsof cannot run, or its output leaves out this process
+    (empty or partial output, e.g. no lsof on PATH or a privacy block), every
+    worktree would look idle, so raise instead.
+    """
+    pid = os.getpid() if own_pid is None else own_pid
+    try:
+        out = (lsof or _run_lsof)()
+    except (subprocess.SubprocessError, OSError) as e:
+        raise CprojError(f"lsof failed ({e}); not removing any worktree") from e
+    seen_self = False
+    paths: List[OpenPath] = []
+    cur_pid, cur_ppid, cur_cmd = 0, 0, ""
+    for line in out.splitlines():
+        tag, value = line[:1], line[1:]
+        if tag == "p":
+            cur_pid, cur_ppid, cur_cmd = int(value), 0, ""
+            seen_self = seen_self or cur_pid == pid
+        elif tag == "R":
+            cur_ppid = int(value)
+        elif tag == "c":
+            cur_cmd = value
+        elif tag == "n" and value.startswith("/"):
+            paths.append((Path(value), cur_pid, cur_ppid, cur_cmd))
+            if _LSOF_ESCAPE.search(value):
+                # Escaped bytes (no usable locale): match the decoded path too
+                paths.append((Path(_lsof_unescape(value)), cur_pid, cur_ppid, cur_cmd))
+    if not seen_self:
+        raise CprojError(
+            "lsof output does not include this process, so it cannot be trusted "
+            "to show which worktrees are in use; not removing any worktree"
+        )
+    return paths
+
+
+def own_process_chain(opened: List[OpenPath]) -> AbstractSet[int]:
+    """This process and its ancestors (the shell that ran cproj, and so on)"""
+    parent = {pid: ppid for _, pid, ppid, _ in opened}
+    chain: set = set()
+    pid = os.getpid()
+    while pid > 1 and pid not in chain:
+        chain.add(pid)
+        pid = parent.get(pid, 0)
+    return chain
+
+
+def _resolved(path: Path) -> Path:
+    try:
+        return path.resolve()
+    except OSError:
+        return path
+
+
+# macOS volumes are case-insensitive by default; git and resolve() keep the
+# spelling they were given, lsof reports the on-disk one. Over-matching only
+# skips a worktree, so fold case there.
+_CASE_INSENSITIVE_FS = sys.platform == "darwin"
+
+
+def _path_key(path: Path) -> str:
+    text = os.path.normpath(str(path))
+    return text.casefold() if _CASE_INSENSITIVE_FS else text
+
+
+def users_of(
+    path: Path, opened: List[OpenPath], spare: AbstractSet[int] = frozenset()
+) -> List[str]:
+    """Processes using ``path`` or anything under it, as "command (pid N)".
+
+    Matches whole path components ("agent-1" is not under "agent-10"), and
+    compares the path both as given and resolved, since lsof reports real
+    paths (~/.cache or /var may be symlinks).
+    """
+    roots = [_path_key(path), _path_key(_resolved(path))]
+    users: Dict[int, str] = {}
+    for p, pid, _, cmd in opened:
+        if pid in spare or pid in users:
+            continue
+        key = _path_key(p)
+        if any(key == root or key.startswith(root.rstrip("/") + "/") for root in roots):
+            users[pid] = f"{cmd} (pid {pid})"
+    return [users[pid] for pid in sorted(users)]
 
 
 class OnePasswordIntegration:
@@ -670,13 +793,65 @@ class GitWorktree:
 
         return worktree_path
 
-    def remove_worktree(self, worktree_path: Path, force: bool = False):
-        """Remove a worktree"""
+    def lock_reason(self, worktree_path: Path) -> Optional[str]:
+        """The lock reason ("" if none given) of a locked worktree, else None.
+
+        git 2.23's `worktree list --porcelain` has no lock lines, so read the
+        `locked` file in the worktree's admin dir. The admin dir is found from
+        the repo, not the worktree's .git file, so a worktree whose folder is
+        gone is still seen as locked.
+        """
+        common = Path(
+            self._run_git(
+                ["rev-parse", "--git-common-dir"], capture_output=True, text=True
+            ).stdout.strip()
+        )
+        if not common.is_absolute():
+            # relative to the directory git ran in (see _run_git)
+            common = (self.repo_path or Path.cwd()) / common
+        target = _resolved(worktree_path)
+        for admin in (common / "worktrees").glob("*"):
+            try:
+                gitdir = Path((admin / "gitdir").read_text().strip())
+            except OSError:
+                continue
+            if _resolved(gitdir.parent) != target and gitdir.parent != worktree_path:
+                continue
+            locked = admin / "locked"
+            return locked.read_text().strip() if locked.exists() else None
+        return None
+
+    def removal_blocker(
+        self, worktree_path: Path, opened: List[OpenPath], spare: AbstractSet[int] = frozenset()
+    ) -> Optional[str]:
+        """Why the worktree must not be removed, or None if nothing blocks it"""
+        reason = self.lock_reason(worktree_path)
+        if reason is not None:
+            return f"locked ({reason})" if reason else "locked"
+        users = users_of(worktree_path, opened, spare)
+        if users:
+            return "in use by " + ", ".join(users)
+        return None
+
+    def remove_worktree(
+        self, worktree_path: Path, force: bool = False, spare_own_chain: bool = False
+    ):
+        """Remove a worktree, unless it is locked or a running process uses it.
+
+        Neither check can be forced. ``spare_own_chain`` ignores cproj and the
+        processes that started it, for commands run from inside the worktree
+        they remove (merge). Raises WorktreeInUseError when blocked.
+        """
+        opened = open_paths()
+        spare = own_process_chain(opened) if spare_own_chain else {os.getpid()}
+        blocker = self.removal_blocker(worktree_path, opened, spare)
+        if blocker:
+            raise WorktreeInUseError(f"{worktree_path} is {blocker}; not removing it")
         cmd = ["worktree", "remove"]
         if force:
-            cmd.append("--force")
+            cmd.append("--force")  # once only: twice would get past a lock
         cmd.append(str(worktree_path))
-        self._run_git(cmd)
+        self._run_git(cmd, capture_output=True, text=True)
 
     def delete_branch(self, branch_name: str, force: bool = False):
         """Delete a branch"""
@@ -688,7 +863,9 @@ class GitWorktree:
         cmd.append(branch_name)
         self._run_git(cmd)
 
-    def remove_worktree_and_branch(self, worktree_path: Path, force: bool = False):
+    def remove_worktree_and_branch(
+        self, worktree_path: Path, force: bool = False, spare_own_chain: bool = False
+    ):
         """Remove a worktree and its associated branch"""
         # First, get the branch name for this worktree
         worktrees = self.list_worktrees()
@@ -700,7 +877,7 @@ class GitWorktree:
                 break
 
         # Remove the worktree first
-        self.remove_worktree(worktree_path, force=force)
+        self.remove_worktree(worktree_path, force=force, spare_own_chain=spare_own_chain)
 
         # Then delete the branch if we found one and it's not a main/master branch
         if branch_name and branch_name not in ["main", "master", "develop"]:
@@ -3511,6 +3688,39 @@ class CprojCLI:
                 print(f"  {path}")
         return kept
 
+    def _drop_in_use(
+        self,
+        git: "GitWorktree",
+        worktrees: List[Dict],
+        repo_path: Path,
+        protected_branches: Sequence[str],
+    ) -> List[Dict]:
+        """Worktrees cleanup may remove: not locked and no process using them.
+
+        Prints the ones dropped. Raises (removing nothing) if lsof fails.
+        Removal checks again just before it acts, since prompts take time.
+        """
+        opened = open_paths()
+        spare = {os.getpid()}
+        kept: List[Dict] = []
+        skipped: List[Tuple[Path, str]] = []
+        for wt in worktrees:
+            path = Path(wt["path"])
+            # The main checkout and protected branches are never removed anyway
+            if path == repo_path or wt.get("branch") in protected_branches:
+                kept.append(wt)
+                continue
+            blocker = git.removal_blocker(path, opened, spare)
+            if blocker:
+                skipped.append((path, blocker))
+            else:
+                kept.append(wt)
+        if skipped:
+            print(f"Skipping {len(skipped)} worktree(s) that are locked or in use:")
+            for path, blocker in skipped:
+                print(f"  {path}: {blocker}")
+        return kept
+
     def _is_interactive(self) -> bool:
         """Check if we're running in an interactive terminal.
 
@@ -5443,7 +5653,13 @@ echo "🔗 Installing MCP servers..."
 
             # Remove worktree and branch
             if not args.keep_worktree:
-                branch_name = git.remove_worktree_and_branch(worktree_path, force=True)
+                try:
+                    branch_name = git.remove_worktree_and_branch(
+                        worktree_path, force=True, spare_own_chain=True
+                    )
+                except WorktreeInUseError as e:
+                    print(f"⚠️  Kept worktree: {e}")
+                    return
 
                 if self._free_port_slot(repo_path, worktree_path):
                     print("📡 Port offset deallocated")
@@ -5714,6 +5930,7 @@ echo "🔗 Installing MCP servers..."
         worktrees = git.list_worktrees()
         kept = self._drop_excluded([Path(wt["path"]) for wt in worktrees])
         worktrees = [wt for wt in worktrees if Path(wt["path"]) in kept]
+        worktrees = self._drop_in_use(git, worktrees, repo_path, protected_branches)
 
         # Interactive prompt for cleanup criteria if not specified and
         # in interactive mode
@@ -5870,28 +6087,11 @@ echo "🔗 Installing MCP servers..."
                                         )
                                     else:
                                         print(f"✅ Removed {wt_path.name}")
+                                except WorktreeInUseError as e:
+                                    print(f"⏭️  Skipped {wt_path.name}: {e}")
                                 except subprocess.CalledProcessError as e:
-                                    # Capture stderr to get the actual git
-                                    # error message
-                                    try:
-                                        result = subprocess.run(
-                                            [
-                                                "git",
-                                                "-C",
-                                                str(repo_path),
-                                                "worktree",
-                                                "remove",
-                                                str(wt["path"]),
-                                            ],
-                                            capture_output=True,
-                                            text=True,
-                                            check=False,
-                                        )
-                                        error_msg = (
-                                            result.stderr.strip() if result.stderr else str(e)
-                                        )
-                                    except Exception:
-                                        error_msg = str(e)
+                                    # git's own message, captured by remove_worktree
+                                    error_msg = (e.stderr or "").strip() or str(e)
 
                                     logger.debug(f"Cleanup error message: '{error_msg}'")
                                     logger.debug(
@@ -6118,24 +6318,8 @@ echo "🔗 Installing MCP servers..."
                         else:
                             print(f"Removed: {path}")
                     except subprocess.CalledProcessError as e:
-                        # Capture stderr to get the actual git error message
-                        try:
-                            result = subprocess.run(
-                                [
-                                    "git",
-                                    "-C",
-                                    str(repo_path),
-                                    "worktree",
-                                    "remove",
-                                    str(path),
-                                ],
-                                capture_output=True,
-                                text=True,
-                                check=False,
-                            )
-                            error_msg = result.stderr.strip() if result.stderr else str(e)
-                        except Exception:
-                            error_msg = str(e)
+                        # git's own message, captured by remove_worktree
+                        error_msg = (e.stderr or "").strip() or str(e)
 
                         if ("is dirty" in error_msg or "--force" in error_msg) and not args.force:
                             print(
